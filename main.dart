@@ -1,0 +1,888 @@
+import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'package:file_picker/file_picker.dart';
+import 'package:file_saver/file_saver.dart';
+import 'package:flutter/material.dart';
+import 'package:hive_flutter/hive_flutter.dart';
+
+const types = ['بيت', 'هيكل', 'أرض'];
+const docs = ['سند زراعي', 'تجاوز', 'أخرى'];
+const statuses = ['معروض', 'محجوز', 'مباع'];
+const statusColors = {
+  'معروض': Colors.green,
+  'محجوز': Colors.orange,
+  'مباع': Colors.red,
+};
+const typeColors = {
+  'بيت': Colors.blue,
+  'هيكل': Colors.purple,
+  'أرض': Colors.brown,
+};
+
+Map<String, dynamic> asMap(dynamic v) => Map<String, dynamic>.from(v as Map);
+String newId() => DateTime.now().microsecondsSinceEpoch.toString();
+String fmtPrice(String s) {
+  final d = s.replaceAll(RegExp(r'[^0-9]'), '');
+  if (d.isEmpty) return s;
+  return d.replaceAllMapped(RegExp(r'\B(?=(\d{3})+(?!\d))'), (m) => ',');
+}
+
+const palette = <Color>[
+  Colors.red, Colors.pink, Colors.purple, Colors.deepPurple,
+  Colors.indigo, Colors.blue, Colors.lightBlue, Colors.cyan,
+  Colors.teal, Colors.green, Colors.lightGreen, Colors.lime,
+  Colors.yellow, Colors.amber, Colors.orange, Colors.deepOrange,
+  Colors.brown, Colors.grey, Colors.blueGrey, Colors.black,
+];
+
+Color typeColor(String t) {
+  final v = DB.settings.get('c_$t');
+  return v == null ? (typeColors[t] ?? Colors.grey) : Color(v as int);
+}
+
+class DB {
+  static late Box maps;
+  static late Box props;
+  static late Box settings;
+  static Future<void> init() async {
+    await Hive.initFlutter();
+    maps = await Hive.openBox('maps');
+    props = await Hive.openBox('props');
+    settings = await Hive.openBox('settings');
+  }
+}
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await DB.init();
+  runApp(const App());
+}
+
+class App extends StatelessWidget {
+  const App({super.key});
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        debugShowCheckedModeBanner: false,
+        title: 'خريطة المكتب العقاري',
+        theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.teal),
+        builder: (c, child) =>
+            Directionality(textDirection: TextDirection.rtl, child: child!),
+        home: const Home(),
+      );
+}
+
+class Filt {
+  String q = '';
+  String? type, doc, status;
+  double? maxPrice, minPrice;
+  bool hideOthers = false;
+  bool get active =>
+      q.isNotEmpty ||
+      type != null ||
+      doc != null ||
+      status != null ||
+      maxPrice != null ||
+      minPrice != null;
+  bool match(Map<String, dynamic> p) {
+    if (q.isNotEmpty &&
+        !('${p['number']} ${p['phone']} ${p['notes']}').contains(q)) {
+      return false;
+    }
+    if (type != null && p['type'] != type) return false;
+    if (doc != null && p['doc'] != doc) return false;
+    if (status != null && p['status'] != status) return false;
+    if (maxPrice != null || minPrice != null) {
+      final pr = double.tryParse(
+          (p['price'] as String).replaceAll(RegExp(r'[^0-9.]'), ''));
+      if (pr == null) return false;
+      if (maxPrice != null && pr > maxPrice!) return false;
+      if (minPrice != null && pr < minPrice!) return false;
+    }
+    return true;
+  }
+}
+
+Widget chips(String label, List<String> items, String? cur,
+    void Function(String?) on,
+    {bool all = false}) {
+  return Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Wrap(spacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+      Text('$label: '),
+      if (all)
+        ChoiceChip(
+            label: const Text('الكل'),
+            selected: cur == null,
+            onSelected: (_) => on(null)),
+      for (final i in items)
+        ChoiceChip(
+            label: Text(i), selected: cur == i, onSelected: (_) => on(i)),
+    ]),
+  );
+}
+
+// ---------------------------------------------------------------- Home
+class Home extends StatefulWidget {
+  const Home({super.key});
+  @override
+  State<Home> createState() => _HomeState();
+}
+
+class _HomeState extends State<Home> {
+  String? mapId, fitFor;
+  bool draw = false, byType = true;
+  final f = Filt();
+  final tc = TransformationController();
+  Size vp = Size.zero;
+  Offset? a, b;
+
+  List<Map<String, dynamic>> get maps => DB.maps.values.map(asMap).toList();
+  Map<String, dynamic>? get cur {
+    final l = maps;
+    if (l.isEmpty) return null;
+    return l.firstWhere((e) => e['id'] == mapId, orElse: () => l.first);
+  }
+
+  List<Map<String, dynamic>> get props => DB.props.values
+      .map(asMap)
+      .where((p) => p['mapId'] == cur?['id'])
+      .toList();
+
+  void zoom(double k) {
+    final p = tc.toScene(Offset(vp.width / 2, vp.height / 2));
+    tc.value = tc.value.clone()
+      ..translate(p.dx, p.dy)
+      ..scale(k)
+      ..translate(-p.dx, -p.dy);
+  }
+
+  Future<void> openSettings() async {
+    await Navigator.push(
+        context, MaterialPageRoute(builder: (_) => const SettingsPage()));
+    setState(() {});
+  }
+
+  Future<void> filterDialog() async {
+    final q = TextEditingController(text: f.q);
+    final price = TextEditingController(
+        text: f.maxPrice == null ? '' : f.maxPrice!.toInt().toString());
+    final minP = TextEditingController(
+        text: f.minPrice == null ? '' : f.minPrice!.toInt().toString());
+    await showDialog(
+        context: context,
+        builder: (_) => StatefulBuilder(
+              builder: (c, set) => AlertDialog(
+                title: const Text('بحث وفلترة'),
+                content: SingleChildScrollView(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    TextField(
+                        controller: q,
+                        decoration: const InputDecoration(
+                            labelText: 'رقم الدار / هاتف / مواصفات')),
+                    Row(children: [
+                      Expanded(
+                          child: TextField(
+                              controller: minP,
+                              keyboardType: TextInputType.number,
+                              decoration:
+                                  const InputDecoration(labelText: 'من سعر'))),
+                      const SizedBox(width: 8),
+                      Expanded(
+                          child: TextField(
+                              controller: price,
+                              keyboardType: TextInputType.number,
+                              decoration:
+                                  const InputDecoration(labelText: 'إلى سعر'))),
+                    ]),
+                    SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('إخفاء الدور غير المطابقة'),
+                        value: f.hideOthers,
+                        onChanged: (v) => set(() => f.hideOthers = v)),
+                    chips('النوع', types, f.type, (v) => set(() => f.type = v),
+                        all: true),
+                    chips('السند', docs, f.doc, (v) => set(() => f.doc = v),
+                        all: true),
+                    chips('الحالة', statuses, f.status,
+                        (v) => set(() => f.status = v),
+                        all: true),
+                  ]),
+                ),
+                actions: [
+                  TextButton(
+                      onPressed: () {
+                        f
+                          ..q = ''
+                          ..type = null
+                          ..doc = null
+                          ..status = null
+                          ..maxPrice = null
+                          ..minPrice = null
+                          ..hideOthers = false;
+                        Navigator.pop(c);
+                      },
+                      child: const Text('مسح')),
+                  FilledButton(
+                      onPressed: () {
+                        f.q = q.text.trim();
+                        f.maxPrice = double.tryParse(price.text.trim());
+                        f.minPrice = double.tryParse(minP.text.trim());
+                        Navigator.pop(c);
+                      },
+                      child: const Text('تطبيق')),
+                ],
+              ),
+            ));
+    setState(() {});
+  }
+
+  void details(Map<String, dynamic> p) {
+    final photos = (p['photos'] as List? ?? []).cast<Uint8List>();
+    Widget row(String l, String v) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            SizedBox(
+                width: 90,
+                child: Text(l, style: const TextStyle(color: Colors.grey))),
+            Expanded(child: SelectableText(v.isEmpty ? '-' : v)),
+          ]),
+        );
+    showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        builder: (c) => SafeArea(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('دار رقم ${p['number']}',
+                          style: Theme.of(context).textTheme.titleLarge),
+                      const Divider(),
+                      row('النوع', p['type']),
+                      row('السند', p['doc']),
+                      row('الحالة', p['status']),
+                      row('السعر', fmtPrice(p['price'])),
+                      row('هاتف المالك', p['phone']),
+                      row('المواصفات', p['notes']),
+                      if (photos.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          height: 110,
+                          child: ListView(
+                              scrollDirection: Axis.horizontal,
+                              children: [
+                                for (final ph in photos)
+                                  Padding(
+                                    padding: const EdgeInsets.only(left: 8),
+                                    child: GestureDetector(
+                                      onTap: () => showDialog(
+                                          context: context,
+                                          builder: (_) => Dialog(
+                                              child: InteractiveViewer(
+                                                  child: Image.memory(ph)))),
+                                      child: Image.memory(ph, height: 110),
+                                    ),
+                                  )
+                              ]),
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      Row(children: [
+                        FilledButton.icon(
+                            onPressed: () {
+                              Navigator.pop(c);
+                              showEditor(context, p, false)
+                                  .then((_) => setState(() {}));
+                            },
+                            icon: const Icon(Icons.edit),
+                            label: const Text('تعديل')),
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                            onPressed: () async {
+                              Navigator.pop(c);
+                              if (await confirm(context, 'حذف هذا الدار؟')) {
+                                await DB.props.delete(p['id']);
+                                setState(() {});
+                              }
+                            },
+                            icon: const Icon(Icons.delete),
+                            label: const Text('حذف')),
+                      ]),
+                    ]),
+              ),
+            ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final m = cur;
+    return Scaffold(
+      appBar: AppBar(
+        title: m == null
+            ? const Text('خريطة المكتب')
+            : DropdownButton<String>(
+                value: m['id'],
+                underline: const SizedBox(),
+                items: [
+                  for (final x in maps)
+                    DropdownMenuItem(value: x['id'] as String, child: Text(x['name']))
+                ],
+                onChanged: (v) => setState(() {
+                  mapId = v;
+                  a = b = null;
+                }),
+              ),
+        actions: [
+          IconButton(
+              tooltip: 'رسم دار جديد',
+              isSelected: draw,
+              icon: const Icon(Icons.add_box_outlined),
+              selectedIcon: const Icon(Icons.add_box),
+              onPressed: m == null ? null : () => setState(() => draw = !draw)),
+          IconButton(
+              tooltip: 'بحث وفلترة',
+              icon: Badge(
+                  isLabelVisible: f.active, child: const Icon(Icons.search)),
+              onPressed: filterDialog),
+          IconButton(
+              tooltip: 'الإعدادات',
+              icon: const Icon(Icons.settings),
+              onPressed: openSettings),
+        ],
+      ),
+      body: m == null
+          ? Center(
+              child: FilledButton.icon(
+                  onPressed: openSettings,
+                  icon: const Icon(Icons.add_photo_alternate),
+                  label: const Text('أضف خريطة من الإعدادات')))
+          : Column(children: [
+              if (draw)
+                Container(
+                    width: double.infinity,
+                    color: Colors.amber.shade100,
+                    padding: const EdgeInsets.all(6),
+                    child: const Text(
+                        'وضع الرسم: اسحب على الخريطة لرسم الدار (التحريك معطل)')),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Row(children: [
+                  for (final e in (byType ? typeColors : statusColors).entries) ...[
+                    Icon(Icons.square, color: byType ? typeColor(e.key) : e.value, size: 14),
+                    Text(' ${e.key}   '),
+                  ],
+                  const Spacer(),
+                  TextButton(
+                      onPressed: () => setState(() => byType = !byType),
+                      child: Text(byType ? 'التلوين: النوع' : 'التلوين: الحالة')),
+                ]),
+              ),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Row(children: [
+                  for (final t in [null, ...types])
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: ChoiceChip(
+                          label: Text(t == null ? 'الكل' : '$t فقط'),
+                          selected: f.type == t,
+                          onSelected: (_) => setState(() => f.type = t)),
+                    ),
+                  const SizedBox(width: 6),
+                  FilterChip(
+                      label: const Text('إخفاء الباقي'),
+                      selected: f.hideOthers,
+                      onSelected: (v) => setState(() => f.hideOthers = v)),
+                ]),
+              ),
+              Expanded(child: viewer(m)),
+            ]),
+    );
+  }
+
+  Widget viewer(Map<String, dynamic> m) {
+    final w = (m['w'] as num).toDouble(), h = (m['h'] as num).toDouble();
+    final ps = props;
+    return LayoutBuilder(builder: (c, box) {
+      vp = Size(box.maxWidth, box.maxHeight);
+      if (fitFor != m['id']) {
+        fitFor = m['id'];
+        final s = math.min(vp.width / w, vp.height / h);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          tc.value = Matrix4.identity()..scale(s);
+        });
+      }
+      return Stack(children: [
+        ClipRect(
+          child: InteractiveViewer(
+            transformationController: tc,
+            constrained: false,
+            minScale: 0.02,
+            maxScale: 12,
+            boundaryMargin: const EdgeInsets.all(3000),
+            panEnabled: !draw,
+            scaleEnabled: !draw,
+            child: SizedBox(
+              width: w,
+              height: h,
+              child: Stack(children: [
+                Image.memory(m['img'] as Uint8List,
+                    width: w, height: h, fit: BoxFit.fill),
+                AnimatedBuilder(
+                  animation: tc,
+                  builder: (_, __) {
+                    final sc = tc.value.getMaxScaleOnAxis();
+                    return Stack(children: [
+                      for (final p in ps) rect(p, w, h, sc),
+                    ]);
+                  },
+                ),
+                if (draw)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onPanStart: (d) => setState(() {
+                        a = d.localPosition;
+                        b = d.localPosition;
+                      }),
+                      onPanUpdate: (d) => setState(() => b = d.localPosition),
+                      onPanEnd: (_) => finishDraw(m, w, h),
+                    ),
+                  ),
+                if (a != null && b != null)
+                  Positioned.fromRect(
+                    rect: Rect.fromPoints(a!, b!),
+                    child: IgnorePointer(
+                        child: Container(
+                            decoration: BoxDecoration(
+                                color: Colors.blue.withOpacity(.25),
+                                border: Border.all(color: Colors.blue, width: 3)))),
+                  ),
+              ]),
+            ),
+          ),
+        ),
+        Positioned(
+          left: 8,
+          bottom: 8,
+          child: Column(children: [
+            FloatingActionButton.small(
+                heroTag: 'zi',
+                onPressed: () => zoom(1.4),
+                child: const Icon(Icons.add)),
+            const SizedBox(height: 6),
+            FloatingActionButton.small(
+                heroTag: 'zo',
+                onPressed: () => zoom(1 / 1.4),
+                child: const Icon(Icons.remove)),
+          ]),
+        ),
+      ]);
+    });
+  }
+
+  Widget rect(Map<String, dynamic> p, double w, double h, double sc) {
+    final ok = f.match(p);
+    if (!ok && f.hideOthers) return const SizedBox.shrink();
+    final col = (byType ? typeColor(p['type']) : statusColors[p['status']]) ??
+        Colors.grey;
+    return Positioned(
+      left: (p['x'] as num) * w,
+      top: (p['y'] as num) * h,
+      width: (p['w'] as num) * w,
+      height: (p['h'] as num) * h,
+      child: GestureDetector(
+        onTap: draw ? null : () => details(p),
+        child: Opacity(
+          opacity: ok ? 1 : .12,
+          child: Container(
+            decoration: BoxDecoration(
+                color: col.withOpacity(.35),
+                border: Border.all(color: col, width: 2 / sc)),
+            alignment: Alignment.center,
+            child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text('${p['number']}',
+                    style: const TextStyle(fontWeight: FontWeight.bold))),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> finishDraw(Map<String, dynamic> m, double w, double h) async {
+    if (a == null || b == null) return;
+    final r = Rect.fromPoints(a!, b!).intersect(Rect.fromLTWH(0, 0, w, h));
+    setState(() => a = b = null);
+    if (r.width < 6 || r.height < 6) return;
+    final p = <String, dynamic>{
+      'id': newId(),
+      'mapId': m['id'],
+      'x': r.left / w,
+      'y': r.top / h,
+      'w': r.width / w,
+      'h': r.height / h,
+      'number': '',
+      'type': types[0],
+      'doc': docs[0],
+      'status': statuses[0],
+      'price': '',
+      'phone': '',
+      'notes': '',
+      'photos': <Uint8List>[],
+    };
+    await showEditor(context, p, true);
+    setState(() => draw = false);
+  }
+}
+
+Future<bool> confirm(BuildContext c, String msg) async =>
+    await showDialog<bool>(
+        context: c,
+        builder: (_) => AlertDialog(
+              content: Text(msg),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(c, false),
+                    child: const Text('إلغاء')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(c, true),
+                    child: const Text('نعم')),
+              ],
+            )) ??
+    false;
+
+Future<void> showEditor(
+    BuildContext c, Map<String, dynamic> p, bool isNew) async {
+  await showModalBottomSheet(
+      context: c,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => Directionality(
+          textDirection: TextDirection.rtl, child: PropEditor(p, isNew)));
+}
+
+class PropEditor extends StatefulWidget {
+  final Map<String, dynamic> p;
+  final bool isNew;
+  const PropEditor(this.p, this.isNew, {super.key});
+  @override
+  State<PropEditor> createState() => _PropEditorState();
+}
+
+class _PropEditorState extends State<PropEditor> {
+  late Map<String, dynamic> p;
+  late TextEditingController num, price, phone, notes;
+  late List<Uint8List> photos;
+
+  @override
+  void initState() {
+    super.initState();
+    p = Map.from(widget.p);
+    num = TextEditingController(text: p['number']);
+    price = TextEditingController(text: p['price']);
+    phone = TextEditingController(text: p['phone']);
+    notes = TextEditingController(text: p['notes']);
+    photos = (p['photos'] as List? ?? []).cast<Uint8List>().toList();
+  }
+
+  Future<void> addPhotos() async {
+    final r = await FilePicker.platform
+        .pickFiles(type: FileType.image, allowMultiple: true, withData: true);
+    if (r == null) return;
+    setState(() {
+      for (final f in r.files) {
+        if (f.bytes != null) photos.add(f.bytes!);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+          bottom: MediaQuery.of(context).viewInsets.bottom,
+          left: 16,
+          right: 16,
+          top: 16),
+      child: SingleChildScrollView(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(widget.isNew ? 'إضافة دار' : 'تعديل الدار',
+              style: Theme.of(context).textTheme.titleLarge),
+          TextField(
+              controller: num,
+              decoration: const InputDecoration(labelText: 'رقم الدار')),
+          chips('النوع', types, p['type'], (v) => setState(() => p['type'] = v)),
+          chips('السند', docs, p['doc'], (v) => setState(() => p['doc'] = v)),
+          chips('الحالة', statuses, p['status'],
+              (v) => setState(() => p['status'] = v)),
+          TextField(
+              controller: price,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'السعر')),
+          TextField(
+              controller: phone,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(labelText: 'رقم المالك')),
+          TextField(
+              controller: notes,
+              maxLines: 3,
+              decoration: const InputDecoration(labelText: 'المواصفات')),
+          const SizedBox(height: 8),
+          Wrap(spacing: 6, runSpacing: 6, children: [
+            for (var i = 0; i < photos.length; i++)
+              Stack(children: [
+                Image.memory(photos[i], width: 80, height: 80, fit: BoxFit.cover),
+                Positioned(
+                    top: 0,
+                    right: 0,
+                    child: InkWell(
+                        onTap: () => setState(() => photos.removeAt(i)),
+                        child: const CircleAvatar(
+                            radius: 10,
+                            backgroundColor: Colors.red,
+                            child: Icon(Icons.close, size: 12, color: Colors.white)))),
+              ]),
+            OutlinedButton.icon(
+                onPressed: addPhotos,
+                icon: const Icon(Icons.add_a_photo),
+                label: const Text('صور')),
+          ]),
+          const SizedBox(height: 12),
+          Row(children: [
+            FilledButton(
+                onPressed: () async {
+                  p['number'] = num.text.trim();
+                  p['price'] = price.text.trim();
+                  p['phone'] = phone.text.trim();
+                  p['notes'] = notes.text.trim();
+                  p['photos'] = photos;
+                  await DB.props.put(p['id'], p);
+                  if (mounted) Navigator.pop(context);
+                },
+                child: const Text('حفظ')),
+            const SizedBox(width: 8),
+            TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('إلغاء')),
+          ]),
+          const SizedBox(height: 16),
+        ]),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- Settings
+class SettingsPage extends StatefulWidget {
+  const SettingsPage({super.key});
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  Future<String?> askName(String init) async {
+    final t = TextEditingController(text: init);
+    return showDialog<String>(
+        context: context,
+        builder: (c) => AlertDialog(
+              title: const Text('اسم المنطقة'),
+              content: TextField(controller: t, autofocus: true),
+              actions: [
+                FilledButton(
+                    onPressed: () => Navigator.pop(c, t.text.trim()),
+                    child: const Text('حفظ'))
+              ],
+            ));
+  }
+
+  Future<void> addMap() async {
+    final r = await FilePicker.platform
+        .pickFiles(type: FileType.image, withData: true);
+    if (r == null || r.files.first.bytes == null) return;
+    final bytes = r.files.first.bytes!;
+    final name = await askName('');
+    if (name == null || name.isEmpty) return;
+    final img = await decodeImageFromList(bytes);
+    final id = newId();
+    await DB.maps.put(id, {
+      'id': id,
+      'name': name,
+      'img': bytes,
+      'w': img.width,
+      'h': img.height,
+    });
+    setState(() {});
+  }
+
+  Future<void> pickColor(String t) async {
+    final cur = typeColor(t).toARGB32();
+    final c = await showDialog<Color>(
+        context: context,
+        builder: (d) => AlertDialog(
+              title: Text('لون $t'),
+              content: Wrap(spacing: 10, runSpacing: 10, children: [
+                for (final col in palette)
+                  GestureDetector(
+                    onTap: () => Navigator.pop(d, col),
+                    child: CircleAvatar(
+                      backgroundColor: col,
+                      radius: 18,
+                      child: col.toARGB32() == cur
+                          ? const Icon(Icons.check, color: Colors.white)
+                          : null,
+                    ),
+                  ),
+              ]),
+            ));
+    if (c != null) {
+      await DB.settings.put('c_$t', c.toARGB32());
+      setState(() {});
+    }
+  }
+
+  Future<void> export() async {
+    final data = {
+      'maps': [
+        for (final m in DB.maps.values.map(asMap))
+          {...m, 'img': base64Encode(m['img'] as Uint8List)}
+      ],
+      'props': [
+        for (final p in DB.props.values.map(asMap))
+          {
+            ...p,
+            'photos': [
+              for (final x in (p['photos'] as List? ?? []).cast<Uint8List>())
+                base64Encode(x)
+            ]
+          }
+      ],
+    };
+    await FileSaver.instance.saveFile(
+        name: 'نسخة_احتياطية_${DateTime.now().toString().substring(0, 10)}',
+        bytes: Uint8List.fromList(utf8.encode(jsonEncode(data))),
+        ext: 'json',
+        mimeType: MimeType.json);
+  }
+
+  Future<void> import() async {
+    final r = await FilePicker.platform.pickFiles(
+        type: FileType.custom, allowedExtensions: ['json'], withData: true);
+    if (r == null || r.files.first.bytes == null) return;
+    try {
+      final d = jsonDecode(utf8.decode(r.files.first.bytes!));
+      for (final m in d['maps']) {
+        final x = asMap(m);
+        x['img'] = base64Decode(x['img']);
+        await DB.maps.put(x['id'], x);
+      }
+      for (final p in d['props']) {
+        final x = asMap(p);
+        x['photos'] = [
+          for (final s in (x['photos'] as List)) base64Decode(s as String)
+        ];
+        await DB.props.put(x['id'], x);
+      }
+      setState(() {});
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('تم الاستيراد')));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('ملف غير صالح')));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final maps = DB.maps.values.map(asMap).toList();
+    final props = DB.props.values.map(asMap).toList();
+    String mapName(String id) =>
+        maps.firstWhere((m) => m['id'] == id, orElse: () => {'name': '?'})['name'];
+    return Scaffold(
+      appBar: AppBar(title: const Text('الإعدادات')),
+      body: ListView(children: [
+        const ListTile(title: Text('ألوان التظليل (حسب النوع)')),
+        for (final t in types)
+          ListTile(
+            leading: CircleAvatar(backgroundColor: typeColor(t), radius: 14),
+            title: Text(t),
+            subtitle: const Text('يغيّر لون كل الدور من هذا النوع'),
+            trailing: const Icon(Icons.palette),
+            onTap: () => pickColor(t),
+          ),
+        const Divider(),
+        const ListTile(title: Text('المناطق (الخرائط)')),
+        for (final m in maps)
+          ListTile(
+            leading: const Icon(Icons.map),
+            title: Text(m['name']),
+            subtitle: Text(
+                '${props.where((p) => p['mapId'] == m['id']).length} دار'),
+            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+              IconButton(
+                  icon: const Icon(Icons.edit),
+                  onPressed: () async {
+                    final n = await askName(m['name']);
+                    if (n != null && n.isNotEmpty) {
+                      m['name'] = n;
+                      await DB.maps.put(m['id'], m);
+                      setState(() {});
+                    }
+                  }),
+              IconButton(
+                  icon: const Icon(Icons.delete),
+                  onPressed: () async {
+                    if (await confirm(
+                        context, 'حذف المنطقة وكل دورها؟')) {
+                      for (final p in props.where((p) => p['mapId'] == m['id'])) {
+                        await DB.props.delete(p['id']);
+                      }
+                      await DB.maps.delete(m['id']);
+                      setState(() {});
+                    }
+                  }),
+            ]),
+          ),
+        ListTile(
+            leading: const Icon(Icons.add_photo_alternate),
+            title: const Text('إضافة خريطة جديدة'),
+            onTap: addMap),
+        const Divider(),
+        const ListTile(title: Text('الدور المسجلة')),
+        for (final p in props)
+          ListTile(
+            title: Text('دار ${p['number']} - ${p['type']} (${p['status']})'),
+            subtitle: Text('${mapName(p['mapId'])} • ${fmtPrice(p['price'])}'),
+            onTap: () async {
+              await showEditor(context, p, false);
+              setState(() {});
+            },
+            trailing: IconButton(
+                icon: const Icon(Icons.delete),
+                onPressed: () async {
+                  if (await confirm(context, 'حذف هذا الدار؟')) {
+                    await DB.props.delete(p['id']);
+                    setState(() {});
+                  }
+                }),
+          ),
+        const Divider(),
+        ListTile(
+            leading: const Icon(Icons.download),
+            title: const Text('تصدير نسخة احتياطية'),
+            onTap: export),
+        ListTile(
+            leading: const Icon(Icons.upload),
+            title: const Text('استيراد نسخة احتياطية'),
+            onTap: import),
+      ]),
+    );
+  }
+}
