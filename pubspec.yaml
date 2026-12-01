@@ -1,0 +1,20 @@
+name: real_estate_map
+description: خريطة المكتب العقاري
+publish_to: "none"
+version: 1.0.0
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  hive_flutter: ^1.1.0
+  file_picker: ^8.1.2
+  file_saver: ^0.2.14
+
+dev_dependencies:
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
