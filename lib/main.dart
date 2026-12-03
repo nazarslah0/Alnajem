@@ -86,7 +86,7 @@ class Filt {
       minPrice != null;
   bool match(Map<String, dynamic> p) {
     if (q.isNotEmpty &&
-        !('${p['number']} ${p['phone']} ${p['notes']}').contains(q)) {
+        !('${p['number']} ${p['owner'] ?? ''} ${p['phone']} ${p['notes']}').contains(q)) {
       return false;
     }
     if (type != null && p['type'] != type) return false;
@@ -179,7 +179,7 @@ class _HomeState extends State<Home> {
                     TextField(
                         controller: q,
                         decoration: const InputDecoration(
-                            labelText: 'رقم الدار / هاتف / مواصفات')),
+                            labelText: 'رقم الدار / اسم المالك / هاتف / مواصفات')),
                     Row(children: [
                       Expanded(
                           child: TextField(
@@ -264,6 +264,7 @@ class _HomeState extends State<Home> {
                       row('السند', p['doc']),
                       row('الحالة', p['status']),
                       row('السعر', fmtPrice(p['price'])),
+                      row('اسم المالك', (p['owner'] ?? '') as String),
                       row('هاتف المالك', p['phone']),
                       row('المواصفات', p['notes']),
                       if (photos.isNotEmpty) ...[
@@ -530,6 +531,7 @@ class _HomeState extends State<Home> {
       'doc': docs[0],
       'status': statuses[0],
       'price': '',
+      'owner': '',
       'phone': '',
       'notes': '',
       'photos': <Uint8List>[],
@@ -575,7 +577,7 @@ class PropEditor extends StatefulWidget {
 
 class _PropEditorState extends State<PropEditor> {
   late Map<String, dynamic> p;
-  late TextEditingController num, price, phone, notes;
+  late TextEditingController num, price, owner, phone, notes;
   late List<Uint8List> photos;
 
   @override
@@ -584,6 +586,7 @@ class _PropEditorState extends State<PropEditor> {
     p = Map.from(widget.p);
     num = TextEditingController(text: p['number']);
     price = TextEditingController(text: p['price']);
+    owner = TextEditingController(text: p['owner'] ?? '');
     phone = TextEditingController(text: p['phone']);
     notes = TextEditingController(text: p['notes']);
     photos = (p['photos'] as List? ?? []).cast<Uint8List>().toList();
@@ -624,6 +627,9 @@ class _PropEditorState extends State<PropEditor> {
               keyboardType: TextInputType.number,
               decoration: const InputDecoration(labelText: 'السعر')),
           TextField(
+              controller: owner,
+              decoration: const InputDecoration(labelText: 'اسم المالك')),
+          TextField(
               controller: phone,
               keyboardType: TextInputType.phone,
               decoration: const InputDecoration(labelText: 'رقم المالك')),
@@ -657,6 +663,7 @@ class _PropEditorState extends State<PropEditor> {
                 onPressed: () async {
                   p['number'] = num.text.trim();
                   p['price'] = price.text.trim();
+                  p['owner'] = owner.text.trim();
                   p['phone'] = phone.text.trim();
                   p['notes'] = notes.text.trim();
                   p['photos'] = photos;
