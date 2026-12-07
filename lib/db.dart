@@ -97,6 +97,7 @@ class Sync {
   static bool enabled = false;
   static final status = ValueNotifier<String>('offline'); // ok | syncing | offline
   static final changes = ValueNotifier<int>(0);
+  static final error = ValueNotifier<String>('');
   static bool _busy = false, _again = false, _started = false;
   static RealtimeChannel? _ch;
 
@@ -160,11 +161,13 @@ class Sync {
       _again = false;
       try {
         status.value = 'syncing';
+        error.value = '';
         await _push();
         await _pull();
         status.value = 'ok';
       } catch (e) {
         debugPrint('sync error: $e');
+        error.value = '$e';
         status.value = 'offline';
       }
     } while (_again);

@@ -169,7 +169,20 @@ class SyncIcon extends StatelessWidget {
               : s == 'syncing'
                   ? Icons.cloud_sync
                   : Icons.cloud_off),
-          onPressed: Sync.kick,
+          onPressed: () {
+            Sync.kick();
+            if (s == 'offline' && Sync.error.value.isNotEmpty) {
+              showDialog(
+                  context: context,
+                  builder: (_) => Directionality(
+                        textDirection: TextDirection.rtl,
+                        child: AlertDialog(
+                          title: const Text('سبب فشل المزامنة'),
+                          content: SelectableText(Sync.error.value),
+                        ),
+                      ));
+            }
+          },
         ),
       );
 }
@@ -249,6 +262,15 @@ class _HomeState extends State<Home> {
   }
 
   String? mapId, fitFor;
+  double? fitW;
+
+  /// يضبط الخريطة كاملة في وسط الشاشة
+  Matrix4 fitM(double w, double h) {
+    final s = math.min(vp.width / w, vp.height / h);
+    return Matrix4.identity()
+      ..translate((vp.width - w * s) / 2, (vp.height - h * s) / 2)
+      ..scale(s);
+  }
   bool draw = false, byType = true;
   final f = Filt();
   final tc = TransformationController();
@@ -527,11 +549,11 @@ class _HomeState extends State<Home> {
     final ps = props;
     return LayoutBuilder(builder: (c, box) {
       vp = Size(box.maxWidth, box.maxHeight);
-      if (fitFor != m['id']) {
+      if (fitFor != m['id'] || fitW != vp.width) {
         fitFor = m['id'];
-        final s = math.min(vp.width / w, vp.height / h);
+        fitW = vp.width;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          tc.value = Matrix4.identity()..scale(s);
+          tc.value = fitM(w, h);
         });
       }
       return Stack(children: [
@@ -588,6 +610,12 @@ class _HomeState extends State<Home> {
           left: 8,
           bottom: 8,
           child: Column(children: [
+            FloatingActionButton.small(
+                heroTag: 'zf',
+                tooltip: 'توسيط الخريطة',
+                onPressed: () => tc.value = fitM(w, h),
+                child: const Icon(Icons.center_focus_strong)),
+            const SizedBox(height: 6),
             FloatingActionButton.small(
                 heroTag: 'zi',
                 onPressed: () => zoom(1.4),
@@ -959,7 +987,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       ? 'كل البيانات متزامنة'
                       : s == 'syncing'
                           ? 'جارٍ المزامنة...'
-                          : 'لا يوجد اتصال - ${DB.dirty.length} تغيير بانتظار المزامنة')),
+                          : 'فشلت المزامنة (${DB.dirty.length} تغيير بانتظار الإرسال)\n${Sync.error.value}')),
               onTap: Sync.kick),
           ListTile(
               leading: const Icon(Icons.logout),
