@@ -23,6 +23,10 @@ create trigger records_ts before insert or update on public.records
 
 create index if not exists records_server_ts_idx on public.records (server_ts);
 
+-- صلاحيات الوصول عبر الـ API (ضرورية إذا لم يُفعَّل خيار Grant API access عند إنشاء المشروع)
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on public.records to authenticated;
+
 alter table public.records enable row level security;
 drop policy if exists "office all" on public.records;
 create policy "office all" on public.records
