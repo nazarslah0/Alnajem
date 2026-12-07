@@ -28,6 +28,10 @@ jobs:
           M=android/app/src/main/AndroidManifest.xml
           # صلاحية الإنترنت مطلوبة للمزامنة في نسخة release
           grep -q 'android.permission.INTERNET' $M || sed -i '0,/<application/s//<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' $M
+          # صلاحية الموقع لزر «موقعي» (GPS)
+          for P in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION; do
+            grep -q "android.permission.$P" $M || sed -i "0,/<application/s//<uses-permission android:name=\"android.permission.$P\"\/>\n    <application/" $M
+          done
           sed -i 's/android:label="[^"]*"/android:label="خريطة المكتب"/' $M
       - run: flutter pub get
       - run: flutter build apk --release
