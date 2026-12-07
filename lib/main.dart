@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:file_saver/file_saver.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
@@ -14,6 +15,7 @@ import 'package:supabase_flutter/supabase_flutter.dart' show AuthException;
 import 'db.dart';
 import 'imgutil.dart';
 import 'shapes.dart';
+import 'tilecache.dart';
 import 'trash.dart';
 
 const types = ['بيت', 'هيكل', 'أرض'];
@@ -91,6 +93,7 @@ TileLayer _google(String lyrs) => TileLayer(
           'https://{s}.google.com/vt/lyrs=$lyrs&hl=ar&x={x}&y={y}&z={z}',
       subdomains: _googleSubs,
       userAgentPackageName: _pkg,
+      tileProvider: kIsWeb ? null : CachedTileProvider(),
       maxNativeZoom: 20,
       maxZoom: 21,
     );
@@ -107,18 +110,21 @@ void saveLayer(int v) => DB.meta.put('layer', v);
 List<Widget> baseLayers(int layer) => [
       if (layer == 2)
         TileLayer(
-            urlTemplate: _osm, userAgentPackageName: _pkg, maxNativeZoom: 19)
+            urlTemplate: _osm, userAgentPackageName: _pkg,
+      tileProvider: kIsWeb ? null : CachedTileProvider(), maxNativeZoom: 19)
       else if (layer >= 3)
         _google(const {3: 's', 4: 'y', 5: 'm', 6: 'p'}[layer]!)
       else ...[
         TileLayer(
             urlTemplate: _esriImagery,
             userAgentPackageName: _pkg,
+      tileProvider: kIsWeb ? null : CachedTileProvider(),
             maxNativeZoom: 19),
         if (layer == 1)
           TileLayer(
               urlTemplate: _esriLabels,
               userAgentPackageName: _pkg,
+      tileProvider: kIsWeb ? null : CachedTileProvider(),
               maxNativeZoom: 18),
       ],
       SimpleAttributionWidget(
@@ -147,6 +153,7 @@ const _liveInteraction =
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await DB.init();
+  await CachedTileProvider.init();
   await Sync.init();
   Sync.start();
   runApp(const App());
@@ -2542,6 +2549,18 @@ class _SettingsPageState extends State<SettingsPage> {
                   MaterialPageRoute(builder: (_) => const TrashPage()));
               setState(() {});
             }),
+        if (!kIsWeb)
+          ListTile(
+              leading: const Icon(Icons.map_outlined),
+              title: const Text('الخرائط المخزنة للعمل بلا إنترنت'),
+              subtitle: Text(
+                  '${(CachedTileProvider.totalBytes / 1048576).toStringAsFixed(0)} ميغابايت • ${CachedTileProvider.count} مربع. تُحفظ تلقائياً ما تعرضه أثناء الاتصال. اضغط للمسح.'),
+              onTap: () async {
+                if (await confirm(context, 'مسح الخرائط المخزنة؟')) {
+                  await CachedTileProvider.clear();
+                  setState(() {});
+                }
+              }),
         ListTile(
             leading: const Icon(Icons.compress),
             title: const Text('تصغير الصور الموجودة'),
