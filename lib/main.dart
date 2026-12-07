@@ -44,19 +44,48 @@ Color typeColor(String t) {
 }
 
 // ---------------------------------------------------------------- الصورة الجوية المباشرة
-const layerNames = ['قمر صناعي', 'قمر صناعي + أسماء', 'خريطة شوارع'];
+const layerNames = [
+  'قمر صناعي (Esri)',
+  'قمر صناعي + أسماء (Esri)',
+  'خريطة شوارع (OSM)',
+  'Google قمر صناعي',
+  'Google هجين (قمر صناعي + أسماء)',
+  'Google خرائط',
+  'Google تضاريس',
+];
 const _esriImagery =
     'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
 const _esriLabels =
     'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
 const _osm = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 const _pkg = 'com.example.real_estate_map';
+const _googleSubs = ['mt0', 'mt1', 'mt2', 'mt3'];
 
-/// طبقات الخريطة الحية: 0 قمر صناعي، 1 قمر صناعي مع أسماء، 2 شوارع
+/// رمز طبقة جوجل: s قمر صناعي، y هجين، m خرائط، p تضاريس
+TileLayer _google(String lyrs) => TileLayer(
+      urlTemplate:
+          'https://{s}.google.com/vt/lyrs=$lyrs&hl=ar&x={x}&y={y}&z={z}',
+      subdomains: _googleSubs,
+      userAgentPackageName: _pkg,
+      maxNativeZoom: 20,
+      maxZoom: 21,
+    );
+
+/// آخر طبقة اختارها المستخدم (محلياً على الجهاز)
+int savedLayer(int def) {
+  final v = DB.meta.get('layer');
+  return (v is int && v >= 0 && v < layerNames.length) ? v : def;
+}
+
+void saveLayer(int v) => DB.meta.put('layer', v);
+
+/// طبقات الخريطة الحية (انظر layerNames)
 List<Widget> baseLayers(int layer) => [
       if (layer == 2)
         TileLayer(
             urlTemplate: _osm, userAgentPackageName: _pkg, maxNativeZoom: 19)
+      else if (layer >= 3)
+        _google(const {3: 's', 4: 'y', 5: 'm', 6: 'p'}[layer]!)
       else ...[
         TileLayer(
             urlTemplate: _esriImagery,
@@ -68,15 +97,20 @@ List<Widget> baseLayers(int layer) => [
               userAgentPackageName: _pkg,
               maxNativeZoom: 18),
       ],
-      const SimpleAttributionWidget(
-          source: Text('Esri, Maxar, Earthstar Geographics, OpenStreetMap')),
+      SimpleAttributionWidget(
+          source: Text(layer >= 3
+              ? '© Google'
+              : 'Esri, Maxar, Earthstar Geographics, OpenStreetMap')),
     ];
 
 Widget layerMenu(int cur, ValueChanged<int> on) => PopupMenuButton<int>(
       tooltip: 'نوع العرض',
       icon: const Icon(Icons.layers),
       initialValue: cur,
-      onSelected: on,
+      onSelected: (v) {
+        saveLayer(v);
+        on(v);
+      },
       itemBuilder: (_) => [
         for (var i = 0; i < layerNames.length; i++)
           PopupMenuItem(value: i, child: Text(layerNames[i]))
@@ -319,7 +353,7 @@ class _HomeState extends State<Home> {
   bool draw = false, byType = true;
   MapController? lmc;
   String? lmcFor;
-  int layer = 0;
+  int layer = savedLayer(0);
   final f = Filt();
   final tc = TransformationController();
   Size vp = Size.zero;
@@ -335,6 +369,17 @@ class _HomeState extends State<Home> {
   List<Map<String, dynamic>> get props => DB.allProps
       .where((p) => p['mapId'] == cur?['id'])
       .toList();
+
+  /// في الخريطة الحية تظهر دور كل المناطق الحية معاً، لأن كل دار محفوظة بإحداثياتها.
+  List<Map<String, dynamic>> get liveProps {
+    final liveIds = {
+      for (final x in maps)
+        if (x['kind'] == 'live') x['id']
+    };
+    return DB.allProps
+        .where((p) => liveIds.contains(p['mapId']) && p['lat1'] != null)
+        .toList();
+  }
 
   void zoom(double k) {
     final p = tc.toScene(Offset(vp.width / 2, vp.height / 2));
@@ -424,6 +469,9 @@ class _HomeState extends State<Home> {
     setState(() {});
   }
 
+  String mapNameOf(String id) => maps.firstWhere((m) => m['id'] == id,
+      orElse: () => {'name': ''})['name'] as String;
+
   void details(Map<String, dynamic> p) {
     final photos = (p['photos'] as List? ?? []).cast<Uint8List>();
     Widget row(String l, String v) => Padding(
@@ -447,6 +495,7 @@ class _HomeState extends State<Home> {
                       Text('دار رقم ${p['number']}',
                           style: Theme.of(context).textTheme.titleLarge),
                       const Divider(),
+                      row('المنطقة', mapNameOf(p['mapId'])),
                       row('النوع', p['type']),
                       row('السند', p['doc']),
                       row('الحالة', p['status']),
@@ -725,7 +774,11 @@ class _HomeState extends State<Home> {
     final mc = lmc!;
     final c0 = LatLng((m['lat'] as num).toDouble(), (m['lng'] as num).toDouble());
     final z0 = (m['zoom'] as num).toDouble();
-    final ps = props;
+    final ps = liveProps;
+    final others = [
+      for (final x in maps)
+        if (x['kind'] == 'live' && x['id'] != m['id']) x
+    ];
     void liveZoom(double dz) {
       final cam = mc.camera;
       mc.move(cam.center, math.max(3.0, math.min(21.0, cam.zoom + dz)));
@@ -747,7 +800,11 @@ class _HomeState extends State<Home> {
           // مستطيلات الدور تتبع الخريطة عند التحريك والتكبير
           Builder(builder: (ctx) {
             final cam = MapCamera.of(ctx);
-            return Stack(children: [for (final p in ps) liveRect(p, cam)]);
+            return Stack(children: [
+              for (final p in ps) liveRect(p, cam, p['mapId'] == m['id']),
+              // أسماء المناطق الأخرى: اضغط للانتقال إليها
+              for (final x in others) regionTag(x, cam),
+            ]);
           }),
         ],
       ),
@@ -801,7 +858,34 @@ class _HomeState extends State<Home> {
     ]);
   }
 
-  Widget liveRect(Map<String, dynamic> p, MapCamera cam) {
+  Widget regionTag(Map<String, dynamic> x, MapCamera cam) {
+    final o = cam.latLngToScreenOffset(
+        LatLng((x['lat'] as num).toDouble(), (x['lng'] as num).toDouble()));
+    return Positioned(
+      left: o.dx - 60,
+      top: o.dy - 14,
+      width: 120,
+      child: GestureDetector(
+        onTap: () => setState(() {
+          mapId = x['id'] as String;
+          a = b = null;
+        }),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+          decoration: BoxDecoration(
+              color: Colors.black.withOpacity(.6),
+              borderRadius: BorderRadius.circular(12)),
+          child: Text('${x['name']}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white, fontSize: 12)),
+        ),
+      ),
+    );
+  }
+
+  Widget liveRect(Map<String, dynamic> p, MapCamera cam, bool mine) {
     if (p['lat1'] == null) return const SizedBox.shrink();
     final body = propBody(p, 2);
     if (body == null) return const SizedBox.shrink();
@@ -809,7 +893,9 @@ class _HomeState extends State<Home> {
         (p['lat1'] as num).toDouble(), (p['lng1'] as num).toDouble()));
     final o2 = cam.latLngToScreenOffset(LatLng(
         (p['lat2'] as num).toDouble(), (p['lng2'] as num).toDouble()));
-    return Positioned.fromRect(rect: Rect.fromPoints(o1, o2), child: body);
+    return Positioned.fromRect(
+        rect: Rect.fromPoints(o1, o2),
+        child: mine ? body : Opacity(opacity: .75, child: body));
   }
 
   Map<String, dynamic> blankProp(String mapId) => <String, dynamic>{
@@ -1299,7 +1385,7 @@ class LivePicker extends StatefulWidget {
 
 class _LivePickerState extends State<LivePicker> {
   final mc = MapController();
-  int layer = 1;
+  int layer = savedLayer(1);
 
   Future<void> goCoords() async {
     final t = TextEditingController();
