@@ -48,7 +48,11 @@ create policy "office all" on public.records
   for all to authenticated using (true) with check (true);
 
 -- المزامنة الفورية
-alter publication supabase_realtime add table public.records;
+do $$
+begin
+  alter publication supabase_realtime add table public.records;
+exception when duplicate_object then null;
+end $$;
 
 -- مخزن الصور والخرائط (خاص)
 insert into storage.buckets (id, name, public)
@@ -59,3 +63,6 @@ drop policy if exists "office files" on storage.objects;
 create policy "office files" on storage.objects
   for all to authenticated
   using (bucket_id = 'files') with check (bucket_id = 'files');
+
+-- تحديث ذاكرة الـ API حتى يرى الجدول فوراً
+notify pgrst, 'reload schema';
