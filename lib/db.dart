@@ -13,7 +13,7 @@ int nowMs() => DateTime.now().millisecondsSinceEpoch;
 /// التخزين المحلي (Hive). كل تعديل يُحفظ محلياً أولاً ثم يُرسل للسحابة.
 /// الحذف يتم بعلامة (del) حتى ينتقل الحذف للأجهزة الأخرى.
 class DB {
-  static late Box maps, props, settings, dirty, meta;
+  static late Box maps, props, settings, dirty, meta, conflicts;
 
   static Future<void> init() async {
     await Hive.initFlutter();
@@ -22,6 +22,7 @@ class DB {
     settings = await Hive.openBox('settings');
     dirty = await Hive.openBox('dirty');
     meta = await Hive.openBox('meta');
+    conflicts = await Hive.openBox('conflicts');
     // ترحيل بيانات النسخ القديمة (بدون وقت تعديل) لترفع للسحابة مرة واحدة
     for (final kind in ['map', 'prop']) {
       final b = box(kind);
@@ -51,10 +52,63 @@ class DB {
   static List<Map<String, dynamic>> get allProps =>
       props.values.map(asMap).where((m) => m['del'] != true).toList();
 
+  /// المحذوفات القابلة للاسترجاع (غير المحذوفة نهائياً)
+  static List<Map<String, dynamic>> get deletedMaps => maps.values
+      .map(asMap)
+      .where((m) => m['del'] == true && m['purged'] != true)
+      .toList();
+  static List<Map<String, dynamic>> get deletedProps => props.values
+      .map(asMap)
+      .where((m) => m['del'] == true && m['purged'] != true)
+      .toList();
+
   static Future<void> putMap(Map<String, dynamic> m) => _put('map', m['id'], m);
   static Future<void> putProp(Map<String, dynamic> p) => _put('prop', p['id'], p);
   static Future<void> delMap(String id) => _tomb('map', id);
-  static Future<void> delProp(String id) => _tomb('prop', id);
+
+  /// [by] = رقم المنطقة إذا حُذفت الدار ضمن حذف منطقتها (لاسترجاعها معها)
+  static Future<void> delProp(String id, {String? by}) =>
+      _tomb('prop', id, by: by);
+
+  /// استرجاع سجل محذوف. يعيد نص الخطأ أو null عند النجاح.
+  static Future<String?> restore(String kind, String id) async {
+    final raw = box(kind).get(id);
+    if (raw == null) return 'السجل غير موجود';
+    final r = asMap(raw);
+    try {
+      if (kind == 'prop' &&
+          (r['photos'] as List? ?? []).isEmpty &&
+          (r['photoPaths'] as List? ?? []).isNotEmpty) {
+        r['photos'] = await Sync.download((r['photoPaths'] as List).cast<String>());
+      }
+      if (kind == 'map' && r['kind'] != 'live' && r['img'] == null) {
+        if (r['imgPath'] == null) return 'صورة هذه الخريطة غير متوفرة، لا يمكن استرجاعها';
+        r['img'] = (await Sync.download([r['imgPath'] as String])).first;
+      }
+    } catch (_) {
+      return 'تعذر تنزيل الصور، تحقق من الاتصال بالإنترنت';
+    }
+    r.remove('purged');
+    await _put(kind, id, r);
+    return null;
+  }
+
+  /// حذف نهائي: تُمسح الصور من الأجهزة ولا يمكن استرجاعه.
+  static Future<void> purge(String kind, String id) async {
+    final raw = box(kind).get(id);
+    if (raw == null) return;
+    final r = asMap(raw);
+    r['del'] = true;
+    r['purged'] = true;
+    r['u'] = nowMs();
+    r.remove('img');
+    r.remove('imgPath');
+    r.remove('photoPaths');
+    r['photos'] = <Uint8List>[];
+    await box(kind).put(id, r);
+    await dirty.put('$kind:$id', true);
+    Sync.kick();
+  }
 
   static int? colorOf(String t) {
     final v = settings.get('c_$t');
@@ -72,20 +126,23 @@ class DB {
   static Future<void> _put(String kind, String id, Map<String, dynamic> r) async {
     r['u'] = nowMs();
     r.remove('del');
+    r.remove('delAt');
+    r.remove('delBy');
     await box(kind).put(id, r);
     await dirty.put('$kind:$id', true);
     Sync.kick();
   }
 
-  static Future<void> _tomb(String kind, String id) async {
+  static Future<void> _tomb(String kind, String id, {String? by}) async {
     final b = box(kind);
     final raw = b.get(id);
     if (raw == null) return;
     final r = asMap(raw);
+    // نُبقي الصور مع المحذوف حتى يمكن استرجاعه (تُمسح عند الحذف النهائي)
     r['del'] = true;
     r['u'] = nowMs();
-    r.remove('img');
-    r['photos'] = <Uint8List>[];
+    r['delAt'] = nowMs();
+    if (by != null) r['delBy'] = by;
     await b.put(id, r);
     await dirty.put('$kind:$id', true);
     Sync.kick();
@@ -185,6 +242,10 @@ class Sync {
     return path;
   }
 
+  static Future<List<Uint8List>> download(List<String> paths) async => [
+        for (final p in paths) await sb.storage.from('files').download(p)
+      ];
+
   static Future<void> _push() async {
     for (final key in DB.dirty.keys.toList()) {
       final k = key as String;
@@ -196,8 +257,31 @@ class Sync {
         continue;
       }
       final r = asMap(raw);
+
+      // لا نكتب فوق نسخة أحدث في السحابة (جهاز آخر عدّل نفس السجل):
+      // نحتفظ بتعديلنا في «تعارضات المزامنة» ونأخذ النسخة الأحدث.
+      final rem = await sb
+          .from('records')
+          .select()
+          .eq('kind', kind)
+          .eq('id', id)
+          .maybeSingle();
+      if (rem != null && (rem['updated_at'] as num) > (r['u'] as num)) {
+        if (r['del'] != true) {
+          await DB.conflicts.put('$kind:$id:${nowMs()}',
+              {'kind': kind, 'id': id, 'rec': r, 'at': nowMs()});
+        }
+        await _apply(Map<String, dynamic>.from(rem));
+        await DB.dirty.delete(k);
+        changes.value++;
+        continue;
+      }
+
       final data = Map<String, dynamic>.from(r);
-      if (r['del'] != true) {
+      if (r['purged'] == true) {
+        data.remove('imgPath');
+        data.remove('photoPaths');
+      } else {
         if (kind == 'map' && r['img'] != null) {
           data['imgPath'] = await _upload(r['img'] as Uint8List, 'maps');
         }

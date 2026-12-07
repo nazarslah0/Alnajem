@@ -5,10 +5,16 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:file_saver/file_saver.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart' show LatLng;
+import 'package:share_plus/share_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' show AuthException;
 import 'db.dart';
+import 'imgutil.dart';
+import 'shapes.dart';
+import 'trash.dart';
 
 const types = ['بيت', 'هيكل', 'أرض'];
 const docs = ['سند زراعي', 'تجاوز', 'أخرى'];
@@ -323,6 +329,8 @@ class Home extends StatefulWidget {
   State<Home> createState() => _HomeState();
 }
 
+double _c01(double v) => v < 0 ? 0 : (v > 1 ? 1 : v);
+
 class _HomeState extends State<Home> {
   void _r() {
     if (mounted) setState(() {});
@@ -337,20 +345,26 @@ class _HomeState extends State<Home> {
   @override
   void dispose() {
     Sync.changes.removeListener(_r);
+    posSub?.cancel();
+    hlT?.cancel();
     super.dispose();
   }
 
   String? mapId, fitFor;
   double? fitW;
-
-  /// يضبط الخريطة كاملة في وسط الشاشة
-  Matrix4 fitM(double w, double h) {
-    final s = math.min(vp.width / w, vp.height / h);
-    return Matrix4.identity()
-      ..translate((vp.width - w * s) / 2, (vp.height - h * s) / 2)
-      ..scale(s);
-  }
   bool draw = false, byType = true;
+  int drawMode = 0; // 0 مستطيل، 1 مضلع
+  List<Offset> drawPts = []; // نقاط المضلع أثناء الرسم (نموذج الإحداثيات)
+  Map<String, dynamic>? editP; // الدار التي يُعدَّل شكلها
+  List<Offset> editPts = [];
+  bool editRect = true;
+  String? hl; // الدار المميّزة بعد الانتقال إليها
+  Timer? hlT;
+  Map<String, dynamic>? focusP;
+  int focusN = 0;
+  StreamSubscription<Position>? posSub;
+  LatLng? me;
+  double meAcc = 0;
   MapController? lmc;
   String? lmcFor;
   int layer = savedLayer(0);
@@ -359,6 +373,40 @@ class _HomeState extends State<Home> {
   Size vp = Size.zero;
   Offset? a, b;
 
+  void snack(String t) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+    }
+  }
+
+  /// يضبط الخريطة كاملة في وسط الشاشة
+  Matrix4 fitM(double w, double h) {
+    final s = math.min(vp.width / w, vp.height / h);
+    return Matrix4.identity()
+      ..translate((vp.width - w * s) / 2, (vp.height - h * s) / 2)
+      ..scale(s);
+  }
+
+  /// يوسّط الشاشة على دار في خريطة الصورة
+  Matrix4 focusM(Map<String, dynamic> p, double w, double h) {
+    final pts = shapePts(p);
+    var x0 = pts.first.dx, x1 = x0, y0 = pts.first.dy, y1 = y0;
+    for (final o in pts) {
+      x0 = math.min(x0, o.dx);
+      x1 = math.max(x1, o.dx);
+      y0 = math.min(y0, o.dy);
+      y1 = math.max(y1, o.dy);
+    }
+    final cx = (x0 + x1) / 2 * w, cy = (y0 + y1) / 2 * h;
+    final bw = math.max((x1 - x0) * w, 1.0), bh = math.max((y1 - y0) * h, 1.0);
+    final fit = math.min(vp.width / w, vp.height / h);
+    final s = math.max(
+        fit, math.min(math.min(vp.width / (bw * 4), vp.height / (bh * 4)), 12.0));
+    return Matrix4.identity()
+      ..translate(vp.width / 2 - cx * s, vp.height / 2 - cy * s)
+      ..scale(s);
+  }
+
   List<Map<String, dynamic>> get maps => DB.allMaps;
   Map<String, dynamic>? get cur {
     final l = maps;
@@ -366,9 +414,8 @@ class _HomeState extends State<Home> {
     return l.firstWhere((e) => e['id'] == mapId, orElse: () => l.first);
   }
 
-  List<Map<String, dynamic>> get props => DB.allProps
-      .where((p) => p['mapId'] == cur?['id'])
-      .toList();
+  List<Map<String, dynamic>> get props =>
+      DB.allProps.where((p) => p['mapId'] == cur?['id']).toList();
 
   /// في الخريطة الحية تظهر دور كل المناطق الحية معاً، لأن كل دار محفوظة بإحداثياتها.
   List<Map<String, dynamic>> get liveProps {
@@ -379,6 +426,15 @@ class _HomeState extends State<Home> {
     return DB.allProps
         .where((p) => liveIds.contains(p['mapId']) && p['lat1'] != null)
         .toList();
+  }
+
+  void resetTools() {
+    a = b = null;
+    drawPts = [];
+    draw = false;
+    editP = null;
+    editPts = [];
+    focusP = null;
   }
 
   void zoom(double k) {
@@ -401,6 +457,7 @@ class _HomeState extends State<Home> {
         text: f.maxPrice == null ? '' : f.maxPrice!.toInt().toString());
     final minP = TextEditingController(
         text: f.minPrice == null ? '' : f.minPrice!.toInt().toString());
+    var applied = false;
     await showDialog(
         context: context,
         builder: (_) => StatefulBuilder(
@@ -460,6 +517,7 @@ class _HomeState extends State<Home> {
                         f.q = q.text.trim();
                         f.maxPrice = double.tryParse(price.text.trim());
                         f.minPrice = double.tryParse(minP.text.trim());
+                        applied = true;
                         Navigator.pop(c);
                       },
                       child: const Text('تطبيق')),
@@ -467,6 +525,74 @@ class _HomeState extends State<Home> {
               ),
             ));
     setState(() {});
+    if (applied && f.active && mounted) showResults();
+  }
+
+  /// قائمة نتائج الفلترة (من كل المناطق). الضغط على نتيجة ينقل الخريطة إليها.
+  void showResults() {
+    final res = DB.allProps.where(f.match).toList();
+    showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        builder: (c) => DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: .6,
+              maxChildSize: .92,
+              builder: (_, sc) => Column(children: [
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text('النتائج (${res.length})',
+                      style: Theme.of(context).textTheme.titleMedium),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: res.isEmpty
+                      ? const Center(child: Text('لا توجد دور مطابقة'))
+                      : ListView.builder(
+                          controller: sc,
+                          itemCount: res.length,
+                          itemBuilder: (_, i) {
+                            final p = res[i];
+                            return ListTile(
+                              leading: Icon(Icons.square,
+                                  color: byType
+                                      ? typeColor(p['type'])
+                                      : statusColors[p['status']]),
+                              title: Text('دار ${p['number']} • ${p['type']}'),
+                              subtitle: Text(
+                                  '${mapNameOf(p['mapId'])} • ${p['status']}${fmtPrice(p['price']).isEmpty ? '' : ' • ${fmtPrice(p['price'])}'}'),
+                              trailing: const Icon(Icons.chevron_left),
+                              onTap: () {
+                                Navigator.pop(c);
+                                goToProp(p);
+                              },
+                            );
+                          },
+                        ),
+                ),
+              ]),
+            ));
+  }
+
+  /// ينتقل إلى الدار (حتى لو كانت في منطقة أخرى) ويميّزها لثوانٍ
+  void goToProp(Map<String, dynamic> p) {
+    final m = maps.firstWhere((x) => x['id'] == p['mapId'], orElse: () => {});
+    if (m.isEmpty) return;
+    setState(() {
+      resetTools();
+      mapId = p['mapId'];
+      hl = p['id'];
+      focusP = p;
+      focusN++;
+    });
+    if (m['kind'] != 'live' && fitFor == m['id']) {
+      tc.value =
+          focusM(p, (m['w'] as num).toDouble(), (m['h'] as num).toDouble());
+    }
+    hlT?.cancel();
+    hlT = Timer(const Duration(seconds: 5), () {
+      if (mounted) setState(() => hl = null);
+    });
   }
 
   String mapNameOf(String id) => maps.firstWhere((m) => m['id'] == id,
@@ -474,6 +600,7 @@ class _HomeState extends State<Home> {
 
   void details(Map<String, dynamic> p) {
     final photos = (p['photos'] as List? ?? []).cast<Uint8List>();
+    final area = areaOf(p), ppm = perMeter(p);
     Widget row(String l, String v) => Padding(
           padding: const EdgeInsets.symmetric(vertical: 3),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -500,6 +627,8 @@ class _HomeState extends State<Home> {
                       row('السند', p['doc']),
                       row('الحالة', p['status']),
                       row('السعر', fmtPrice(p['price'])),
+                      if (area != null) row('المساحة', '${fmtNum(area)} م²'),
+                      if (ppm != null) row('سعر المتر', fmtNum(ppm)),
                       row('اسم المالك', (p['owner'] ?? '') as String),
                       row('هاتف المالك', p['phone']),
                       row('المواصفات', p['notes']),
@@ -526,7 +655,7 @@ class _HomeState extends State<Home> {
                         ),
                       ],
                       const SizedBox(height: 12),
-                      Row(children: [
+                      Wrap(spacing: 8, runSpacing: 6, children: [
                         FilledButton.icon(
                             onPressed: () {
                               Navigator.pop(c);
@@ -535,13 +664,39 @@ class _HomeState extends State<Home> {
                             },
                             icon: const Icon(Icons.edit),
                             label: const Text('تعديل')),
-                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.pop(c);
+                              startEdit(p);
+                            },
+                            icon: const Icon(Icons.open_with),
+                            label: const Text('تعديل الشكل')),
+                        OutlinedButton.icon(
+                            onPressed: () =>
+                                shareProp(context, p, mapNameOf(p['mapId'])),
+                            icon: const Icon(Icons.share),
+                            label: const Text('مشاركة')),
                         OutlinedButton.icon(
                             onPressed: () async {
                               Navigator.pop(c);
-                              if (await confirm(context, 'حذف هذا الدار؟')) {
+                              if (await confirm(context,
+                                  'حذف هذا الدار؟ (يمكن استرجاعها من المحذوفات)')) {
                                 await DB.delProp(p['id']);
                                 setState(() {});
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                          content:
+                                              Text('تم حذف دار ${p['number']}'),
+                                          action: SnackBarAction(
+                                              label: 'تراجع',
+                                              onPressed: () async {
+                                                final e = await DB.restore(
+                                                    'prop', p['id']);
+                                                if (e != null) snack(e);
+                                                if (mounted) setState(() {});
+                                              })));
+                                }
                               }
                             },
                             icon: const Icon(Icons.delete),
@@ -550,6 +705,220 @@ class _HomeState extends State<Home> {
                     ]),
               ),
             ));
+  }
+
+  // ---------------- تعديل شكل الدار
+  void startEdit(Map<String, dynamic> p) {
+    setState(() {
+      draw = false;
+      a = b = null;
+      drawPts = [];
+      hl = null;
+      editP = p;
+      editPts = shapePts(p);
+      editRect = p['pts'] == null;
+    });
+  }
+
+  Future<void> saveEdit() async {
+    final p = Map<String, dynamic>.from(editP!);
+    setShape(p, editPts, editRect, isLiveProp(p));
+    await DB.putProp(p);
+    if (mounted) {
+      setState(() {
+        editP = null;
+        editPts = [];
+      });
+    }
+  }
+
+  void cancelEdit() => setState(() {
+        editP = null;
+        editPts = [];
+      });
+
+  /// تحريك زاوية مستطيل: الزاوية المقابلة ثابتة والمجاورتان تتبعانها
+  void moveRectCorner(int i, Offset q) {
+    final n1 = (i + 1) % 4, n3 = (i + 3) % 4;
+    editPts[i] = q;
+    if (i.isEven) {
+      editPts[n1] = Offset(editPts[n1].dx, q.dy);
+      editPts[n3] = Offset(q.dx, editPts[n3].dy);
+    } else {
+      editPts[n3] = Offset(editPts[n3].dx, q.dy);
+      editPts[n1] = Offset(q.dx, editPts[n1].dy);
+    }
+  }
+
+  /// مقابض التعديل: زاوية/نقطة لكل رأس، نقطة منتصف لإضافة رأس (مضلع)،
+  /// ومقبض أوسط لتحريك الدار كلها. الضغط المطوّل على رأس يحذفه.
+  List<Widget> editLayer({
+    required Offset Function(Offset) toScr,
+    required Offset Function(Offset, Offset) shift,
+    required double k,
+    required double border,
+  }) {
+    final pts = editPts;
+    final scr = [for (final o in pts) toScr(o)];
+    Widget handle(Offset c,
+        {required Color fill,
+        double dot = 22,
+        IconData? icon,
+        void Function(Offset d)? onDrag,
+        VoidCallback? onTap,
+        VoidCallback? onLong}) {
+      final t = 48 * k;
+      return Positioned(
+        left: c.dx - t / 2,
+        top: c.dy - t / 2,
+        width: t,
+        height: t,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onScaleUpdate:
+              onDrag == null ? null : (d) => setState(() => onDrag(d.focalPointDelta)),
+          onTap: onTap,
+          onLongPress: onLong,
+          child: Center(
+            child: Container(
+              width: dot * k,
+              height: dot * k,
+              decoration: BoxDecoration(
+                  color: fill,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: Colors.white, width: 2 * k)),
+              child: icon == null
+                  ? null
+                  : Icon(icon, size: dot * k * .7, color: Colors.white),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final n = pts.length;
+    return [
+      Positioned.fill(
+          child: IgnorePointer(
+              child: CustomPaint(painter: PolyPainter(scr, Colors.blue, border)))),
+      if (!editRect)
+        for (var i = 0; i < n; i++)
+          handle((scr[i] + scr[(i + 1) % n]) / 2,
+              fill: Colors.lightBlue.withOpacity(.7),
+              dot: 14,
+              onTap: () => setState(
+                  () => editPts.insert(i + 1, (pts[i] + pts[(i + 1) % n]) / 2))),
+      handle(toScr(centroid(pts)),
+          fill: Colors.deepOrange,
+          dot: 28,
+          icon: Icons.open_with,
+          onDrag: (d) => editPts = [for (final o in editPts) shift(o, d)]),
+      for (var i = 0; i < n; i++)
+        handle(scr[i],
+            fill: Colors.blue,
+            onDrag: (d) {
+              final q = shift(editPts[i], d);
+              if (editRect) {
+                moveRectCorner(i, q);
+              } else {
+                editPts[i] = q;
+              }
+            },
+            onLong: (!editRect && n > 3)
+                ? () => setState(() => editPts.removeAt(i))
+                : null),
+    ];
+  }
+
+  // ---------------- GPS
+  Future<void> gpsPressed(MapController mc) async {
+    if (posSub != null) {
+      if (me != null) {
+        mc.move(me!, math.max(mc.camera.zoom, 18.0));
+      }
+      return;
+    }
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        return snack('فعّل خدمة الموقع (GPS) في الجهاز');
+      }
+      var perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied) {
+        perm = await Geolocator.requestPermission();
+      }
+      if (perm == LocationPermission.denied ||
+          perm == LocationPermission.deniedForever) {
+        return snack('لم يتم السماح للتطبيق بالوصول إلى الموقع');
+      }
+      var first = true;
+      posSub = Geolocator.getPositionStream(
+              locationSettings: const LocationSettings(
+                  accuracy: LocationAccuracy.high, distanceFilter: 3))
+          .listen((pos) {
+        if (!mounted) return;
+        final ll = LatLng(pos.latitude, pos.longitude);
+        setState(() {
+          me = ll;
+          meAcc = pos.accuracy;
+        });
+        if (first) {
+          first = false;
+          final c = lmc;
+          if (c != null) c.move(ll, math.max(c.camera.zoom, 18.0));
+        }
+      }, onError: (_) {
+        snack('تعذر تحديد الموقع');
+        stopGps();
+      });
+      setState(() {});
+    } catch (_) {
+      snack('تعذر تحديد الموقع');
+    }
+  }
+
+  void stopGps() {
+    posSub?.cancel();
+    setState(() {
+      posSub = null;
+      me = null;
+    });
+  }
+
+  List<Widget> meDot(MapCamera cam) {
+    final o = cam.latLngToScreenOffset(me!);
+    final mpp = 156543.03392 *
+        math.cos(me!.latitude * math.pi / 180) /
+        math.pow(2, cam.zoom);
+    final r = math.min(meAcc / mpp, 2000.0);
+    return [
+      if (r > 14)
+        Positioned(
+            left: o.dx - r,
+            top: o.dy - r,
+            width: 2 * r,
+            height: 2 * r,
+            child: IgnorePointer(
+                child: DecoratedBox(
+                    decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Colors.blue.withOpacity(.15),
+                        border:
+                            Border.all(color: Colors.blue.withOpacity(.4)))))),
+      Positioned(
+          left: o.dx - 10,
+          top: o.dy - 10,
+          width: 20,
+          height: 20,
+          child: IgnorePointer(
+              child: DecoratedBox(
+                  decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Colors.blue,
+                      border: Border.all(color: Colors.white, width: 3),
+                      boxShadow: const [
+                    BoxShadow(blurRadius: 4, color: Colors.black38)
+                  ])))),
+    ];
   }
 
   @override
@@ -568,7 +937,7 @@ class _HomeState extends State<Home> {
                 ],
                 onChanged: (v) => setState(() {
                   mapId = v;
-                  a = b = null;
+                  resetTools();
                 }),
               ),
         actions: [
@@ -577,7 +946,13 @@ class _HomeState extends State<Home> {
               isSelected: draw,
               icon: const Icon(Icons.add_box_outlined),
               selectedIcon: const Icon(Icons.add_box),
-              onPressed: m == null ? null : () => setState(() => draw = !draw)),
+              onPressed: (m == null || editP != null)
+                  ? null
+                  : () => setState(() {
+                        draw = !draw;
+                        a = b = null;
+                        drawPts = [];
+                      })),
           if (Sync.enabled) const SyncIcon(),
           IconButton(
               tooltip: 'بحث وفلترة',
@@ -601,9 +976,64 @@ class _HomeState extends State<Home> {
                 Container(
                     width: double.infinity,
                     color: Colors.amber.shade100,
-                    padding: const EdgeInsets.all(6),
-                    child: const Text(
-                        'وضع الرسم: اسحب على الخريطة لرسم الدار (التحريك معطل)')),
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    child: Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          SegmentedButton<int>(
+                            showSelectedIcon: false,
+                            style: const ButtonStyle(
+                                visualDensity: VisualDensity.compact),
+                            segments: const [
+                              ButtonSegment(
+                                  value: 0,
+                                  icon: Icon(Icons.crop_square),
+                                  label: Text('مستطيل')),
+                              ButtonSegment(
+                                  value: 1,
+                                  icon: Icon(Icons.change_history),
+                                  label: Text('مضلع')),
+                            ],
+                            selected: {drawMode},
+                            onSelectionChanged: (s) => setState(() {
+                              drawMode = s.first;
+                              a = b = null;
+                              drawPts = [];
+                            }),
+                          ),
+                          if (drawMode == 0)
+                            const Text('اسحب لرسم الدار (التحريك معطل)')
+                          else ...[
+                            Text('اضغط لإضافة نقاط (${drawPts.length})'),
+                            IconButton(
+                                tooltip: 'تراجع عن آخر نقطة',
+                                icon: const Icon(Icons.undo),
+                                onPressed: drawPts.isEmpty
+                                    ? null
+                                    : () => setState(() => drawPts.removeLast())),
+                            FilledButton(
+                                onPressed:
+                                    drawPts.length < 3 ? null : () => finishPoly(m),
+                                child: const Text('إنهاء')),
+                          ],
+                        ])),
+              if (editP != null)
+                Container(
+                    width: double.infinity,
+                    color: Colors.lightBlue.shade100,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    child: Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                              'تعديل شكل دار ${editP!['number']}: اسحب النقاط${editRect ? '' : ' (اضغط الصغيرة للإضافة، مطولاً للحذف)'}'),
+                          FilledButton(onPressed: saveEdit, child: const Text('حفظ')),
+                          TextButton(onPressed: cancelEdit, child: const Text('إلغاء')),
+                        ])),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 child: Row(children: [
@@ -621,6 +1051,15 @@ class _HomeState extends State<Home> {
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 child: Row(children: [
+                  if (f.active)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: ActionChip(
+                          avatar: const Icon(Icons.list, size: 18),
+                          label: Text(
+                              'النتائج (${DB.allProps.where(f.match).length})'),
+                          onPressed: showResults),
+                    ),
                   for (final t in [null, ...types])
                     Padding(
                       padding: const EdgeInsets.only(left: 6),
@@ -650,10 +1089,12 @@ class _HomeState extends State<Home> {
       if (fitFor != m['id'] || fitW != vp.width) {
         fitFor = m['id'];
         fitW = vp.width;
+        final fp = (focusP != null && focusP!['mapId'] == m['id']) ? focusP : null;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          tc.value = fitM(w, h);
+          tc.value = fp != null ? focusM(fp, w, h) : fitM(w, h);
         });
       }
+      final rectDraw = draw && drawMode == 0;
       return Stack(children: [
         ClipRect(
           child: InteractiveViewer(
@@ -662,8 +1103,8 @@ class _HomeState extends State<Home> {
             minScale: 0.02,
             maxScale: 12,
             boundaryMargin: const EdgeInsets.all(3000),
-            panEnabled: !draw,
-            scaleEnabled: !draw,
+            panEnabled: !rectDraw,
+            scaleEnabled: !rectDraw,
             child: SizedBox(
               width: w,
               height: h,
@@ -675,11 +1116,27 @@ class _HomeState extends State<Home> {
                   builder: (_, __) {
                     final sc = tc.value.getMaxScaleOnAxis();
                     return Stack(children: [
-                      for (final p in ps) rect(p, w, h, sc),
+                      for (final p in ps)
+                        if (p['id'] != editP?['id']) shapeWidget(p, w, h, sc),
+                      if (draw && drawMode == 1 && drawPts.isNotEmpty)
+                        Positioned.fill(
+                            child: IgnorePointer(
+                                child: CustomPaint(
+                                    painter: DraftPainter([
+                          for (final o in drawPts) Offset(o.dx * w, o.dy * h)
+                        ], 1 / sc)))),
+                      if (editP != null && editP!['mapId'] == m['id'])
+                        ...editLayer(
+                            toScr: (o) => Offset(o.dx * w, o.dy * h),
+                            shift: (o, d) => Offset(
+                                _c01(o.dx + d.dx / (sc * w)),
+                                _c01(o.dy + d.dy / (sc * h))),
+                            k: 1 / sc,
+                            border: 2 / sc),
                     ]);
                   },
                 ),
-                if (draw)
+                if (rectDraw)
                   Positioned.fill(
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
@@ -689,6 +1146,15 @@ class _HomeState extends State<Home> {
                       }),
                       onPanUpdate: (d) => setState(() => b = d.localPosition),
                       onPanEnd: (_) => finishDraw(m, w, h),
+                    ),
+                  ),
+                if (draw && drawMode == 1)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTapUp: (d) => setState(() => drawPts.add(Offset(
+                          _c01(d.localPosition.dx / w),
+                          _c01(d.localPosition.dy / h)))),
                     ),
                   ),
                 if (a != null && b != null)
@@ -729,20 +1195,23 @@ class _HomeState extends State<Home> {
     });
   }
 
-  /// صندوق الدار الملوّن (مشترك بين الخريطة الصورة والصورة الجوية)
+  Color colOf(Map<String, dynamic> p) =>
+      (byType ? typeColor(p['type']) : statusColors[p['status']]) ?? Colors.grey;
+
+  /// صندوق الدار المستطيل (مشترك بين الخريطة الصورة والصورة الجوية)
   Widget? propBody(Map<String, dynamic> p, double border) {
     final ok = f.match(p);
-    if (!ok && f.hideOthers) return null;
-    final col = (byType ? typeColor(p['type']) : statusColors[p['status']]) ??
-        Colors.grey;
+    final isHl = p['id'] == hl;
+    if (!ok && f.hideOthers && !isHl) return null;
+    final col = isHl ? Colors.yellow : colOf(p);
     return GestureDetector(
-      onTap: draw ? null : () => details(p),
+      onTap: (draw || editP != null) ? null : () => details(p),
       child: Opacity(
-        opacity: ok ? 1 : .12,
+        opacity: (ok || isHl) ? 1 : .12,
         child: Container(
           decoration: BoxDecoration(
               color: col.withOpacity(.35),
-              border: Border.all(color: col, width: border)),
+              border: Border.all(color: col, width: isHl ? border * 2.5 : border)),
           alignment: Alignment.center,
           child: FittedBox(
               fit: BoxFit.scaleDown,
@@ -751,6 +1220,36 @@ class _HomeState extends State<Home> {
         ),
       ),
     );
+  }
+
+  /// مضلع الدار على نقاط الشاشة (الضغط داخل المضلع فقط)
+  Widget? polyBody(Map<String, dynamic> p, List<Offset> scr, double border,
+      {double font = 14}) {
+    final ok = f.match(p);
+    final isHl = p['id'] == hl;
+    if (!ok && f.hideOthers && !isHl) return null;
+    return GestureDetector(
+      behavior: HitTestBehavior.deferToChild,
+      onTap: (draw || editP != null) ? null : () => details(p),
+      child: Opacity(
+        opacity: (ok || isHl) ? 1 : .12,
+        child: CustomPaint(
+          size: Size.infinite,
+          painter: PolyPainter(scr, isHl ? Colors.yellow : colOf(p),
+              isHl ? border * 2.5 : border,
+              label: '${p['number']}', fontSize: font),
+        ),
+      ),
+    );
+  }
+
+  Widget shapeWidget(Map<String, dynamic> p, double w, double h, double sc) {
+    if (p['pts'] != null) {
+      final scr = [for (final o in shapePts(p)) Offset(o.dx * w, o.dy * h)];
+      final body = polyBody(p, scr, 2 / sc, font: 14 / sc);
+      return body == null ? const SizedBox.shrink() : Positioned.fill(child: body);
+    }
+    return rect(p, w, h, sc);
   }
 
   Widget rect(Map<String, dynamic> p, double w, double h, double sc) {
@@ -767,13 +1266,21 @@ class _HomeState extends State<Home> {
 
   // ---------------- الصورة الجوية المباشرة
   Widget liveViewer(Map<String, dynamic> m) {
-    if (lmcFor != m['id']) {
+    final fk = '${m['id']}-$focusN';
+    if (lmcFor != fk) {
       lmc = MapController();
-      lmcFor = m['id'];
+      lmcFor = fk;
     }
     final mc = lmc!;
     final c0 = LatLng((m['lat'] as num).toDouble(), (m['lng'] as num).toDouble());
     final z0 = (m['zoom'] as num).toDouble();
+    final fp = (focusP != null && focusP!['mapId'] == m['id']) ? focusP : null;
+    var start = c0, startZ = z0;
+    if (fp != null) {
+      final c = centroid(shapePts(fp));
+      start = LatLng(c.dy, c.dx);
+      startZ = 19;
+    }
     final ps = liveProps;
     final others = [
       for (final x in maps)
@@ -786,29 +1293,52 @@ class _HomeState extends State<Home> {
 
     return Stack(children: [
       FlutterMap(
-        key: ValueKey(m['id']),
+        key: ValueKey(fk),
         mapController: mc,
         options: MapOptions(
-          initialCenter: c0,
-          initialZoom: z0,
+          initialCenter: start,
+          initialZoom: startZ,
           minZoom: 3,
           maxZoom: 21,
           interactionOptions: _liveInteraction,
+          onTap: (tp, ll) {
+            if (draw && drawMode == 1) {
+              setState(() => drawPts.add(Offset(ll.longitude, ll.latitude)));
+            }
+          },
         ),
         children: [
           ...baseLayers(layer),
-          // مستطيلات الدور تتبع الخريطة عند التحريك والتكبير
+          // مستطيلات ومضلعات الدور تتبع الخريطة عند التحريك والتكبير
           Builder(builder: (ctx) {
             final cam = MapCamera.of(ctx);
+            Offset scr(Offset o) => cam.latLngToScreenOffset(LatLng(o.dy, o.dx));
             return Stack(children: [
-              for (final p in ps) liveRect(p, cam, p['mapId'] == m['id']),
+              for (final p in ps)
+                if (p['id'] != editP?['id']) liveShape(p, cam, p['mapId'] == m['id']),
               // أسماء المناطق الأخرى: اضغط للانتقال إليها
               for (final x in others) regionTag(x, cam),
+              if (draw && drawMode == 1 && drawPts.isNotEmpty)
+                Positioned.fill(
+                    child: IgnorePointer(
+                        child: CustomPaint(
+                            painter: DraftPainter(
+                                [for (final o in drawPts) scr(o)], 1)))),
+              if (me != null) ...meDot(cam),
+              if (editP != null && editP!['mapId'] == m['id'])
+                ...editLayer(
+                    toScr: scr,
+                    shift: (o, d) {
+                      final ll = cam.screenOffsetToLatLng(scr(o) + d);
+                      return Offset(ll.longitude, ll.latitude);
+                    },
+                    k: 1,
+                    border: 3),
             ]);
           }),
         ],
       ),
-      if (draw)
+      if (draw && drawMode == 0)
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
@@ -820,7 +1350,7 @@ class _HomeState extends State<Home> {
             onPanEnd: (_) => finishLive(m, mc),
           ),
         ),
-      if (draw && a != null && b != null)
+      if (draw && drawMode == 0 && a != null && b != null)
         Positioned.fromRect(
           rect: Rect.fromPoints(a!, b!),
           child: IgnorePointer(
@@ -837,6 +1367,22 @@ class _HomeState extends State<Home> {
               elevation: 3,
               shape: const CircleBorder(),
               child: layerMenu(layer, (v) => setState(() => layer = v))),
+          const SizedBox(height: 6),
+          GestureDetector(
+            onLongPress: posSub == null ? null : stopGps,
+            child: FloatingActionButton.small(
+                heroTag: 'gps',
+                tooltip: 'موقعي (اضغط مطولاً للإيقاف)',
+                onPressed: () => gpsPressed(mc),
+                child: (posSub != null && me == null)
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : Icon(posSub != null
+                        ? Icons.my_location
+                        : Icons.location_searching)),
+          ),
           const SizedBox(height: 6),
           FloatingActionButton.small(
               heroTag: 'lc',
@@ -868,7 +1414,7 @@ class _HomeState extends State<Home> {
       child: GestureDetector(
         onTap: () => setState(() {
           mapId = x['id'] as String;
-          a = b = null;
+          resetTools();
         }),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
@@ -885,8 +1431,17 @@ class _HomeState extends State<Home> {
     );
   }
 
-  Widget liveRect(Map<String, dynamic> p, MapCamera cam, bool mine) {
+  Widget liveShape(Map<String, dynamic> p, MapCamera cam, bool mine) {
     if (p['lat1'] == null) return const SizedBox.shrink();
+    if (p['pts'] != null) {
+      final scr = [
+        for (final o in shapePts(p)) cam.latLngToScreenOffset(LatLng(o.dy, o.dx))
+      ];
+      final body = polyBody(p, scr, 2);
+      if (body == null) return const SizedBox.shrink();
+      return Positioned.fill(
+          child: mine ? body : Opacity(opacity: .75, child: body));
+    }
     final body = propBody(p, 2);
     if (body == null) return const SizedBox.shrink();
     final o1 = cam.latLngToScreenOffset(LatLng(
@@ -910,6 +1465,7 @@ class _HomeState extends State<Home> {
         'doc': docs[0],
         'status': statuses[0],
         'price': '',
+        'area': '',
         'owner': '',
         'phone': '',
         'notes': '',
@@ -945,6 +1501,15 @@ class _HomeState extends State<Home> {
     await showEditor(context, p, true);
     setState(() => draw = false);
   }
+
+  Future<void> finishPoly(Map<String, dynamic> m) async {
+    if (drawPts.length < 3) return;
+    final p = blankProp(m['id']);
+    setShape(p, List<Offset>.of(drawPts), false, m['kind'] == 'live');
+    setState(() => drawPts = []);
+    await showEditor(context, p, true);
+    if (mounted) setState(() => draw = false);
+  }
 }
 
 Future<bool> confirm(BuildContext c, String msg) async =>
@@ -962,6 +1527,111 @@ Future<bool> confirm(BuildContext c, String msg) async =>
               ],
             )) ??
     false;
+
+/// تأكيد يتطلب كتابة كلمة معينة (للحذف الخطير)
+Future<bool> confirmTyped(BuildContext c, String msg, String word) async {
+  final t = TextEditingController();
+  return await showDialog<bool>(
+          context: c,
+          builder: (_) => StatefulBuilder(
+                builder: (d, set) => AlertDialog(
+                  content: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(msg),
+                        const SizedBox(height: 12),
+                        TextField(
+                            controller: t,
+                            autofocus: true,
+                            onChanged: (_) => set(() {}),
+                            decoration: InputDecoration(
+                                labelText: 'اكتب «$word» للتأكيد')),
+                      ]),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(d, false),
+                        child: const Text('إلغاء')),
+                    FilledButton(
+                        onPressed: t.text.trim() == word.trim()
+                            ? () => Navigator.pop(d, true)
+                            : null,
+                        child: const Text('حذف')),
+                  ],
+                ),
+              )) ??
+      false;
+}
+
+/// يعرض مؤشر انتظار أثناء عملية طويلة (مثل ضغط الصور)
+Future<T> withBusy<T>(BuildContext c, String msg, Future<T> Function() job) async {
+  showDialog(
+      context: c,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+            canPop: false,
+            child: AlertDialog(
+                content: Row(children: [
+              const CircularProgressIndicator(),
+              const SizedBox(width: 16),
+              Expanded(child: Text(msg)),
+            ])),
+          ));
+  try {
+    return await job();
+  } finally {
+    if (c.mounted) Navigator.of(c).pop();
+  }
+}
+
+/// مشاركة الدار (صور + تفاصيل) عبر واتساب أو غيره، بدون اسم المالك ورقمه.
+Future<void> shareProp(
+    BuildContext context, Map<String, dynamic> p, String region) async {
+  final area = areaOf(p), ppm = perMeter(p);
+  String? loc;
+  if (isLiveProp(p)) {
+    final c = centroid(shapePts(p));
+    loc = 'https://www.google.com/maps?q=${c.dy.toStringAsFixed(6)},${c.dx.toStringAsFixed(6)}';
+  }
+  final price = fmtPrice('${p['price'] ?? ''}');
+  final notes = '${p['notes'] ?? ''}'.trim();
+  final text = [
+    'دار رقم ${p['number']}${region.isEmpty ? '' : ' - $region'}',
+    'النوع: ${p['type']}',
+    'السند: ${p['doc']}',
+    'الحالة: ${p['status']}',
+    if (price.isNotEmpty) 'السعر: $price',
+    if (area != null) 'المساحة: ${fmtNum(area)} م²',
+    if (ppm != null) 'سعر المتر: ${fmtNum(ppm)}',
+    if (notes.isNotEmpty) 'المواصفات: $notes',
+    if (loc != null) 'الموقع: $loc',
+  ].join('\n');
+  final photos = (p['photos'] as List? ?? []).cast<Uint8List>().take(6).toList();
+  try {
+    if (photos.isNotEmpty) {
+      await Share.shareXFiles([
+        for (var i = 0; i < photos.length; i++)
+          XFile.fromData(photos[i],
+              mimeType: photos[i].isNotEmpty && photos[i][0] == 0x89
+                  ? 'image/png'
+                  : 'image/jpeg',
+              name: 'dar_${p['number']}_${i + 1}.${photos[i].isNotEmpty && photos[i][0] == 0x89 ? 'png' : 'jpg'}')
+      ], text: text);
+    } else {
+      await Share.share(text);
+    }
+  } catch (_) {
+    try {
+      await Share.share(text);
+    } catch (_) {
+      await Clipboard.setData(ClipboardData(text: text));
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('تعذرت المشاركة، تم نسخ التفاصيل إلى الحافظة')));
+      }
+    }
+  }
+}
 
 Future<void> showEditor(
     BuildContext c, Map<String, dynamic> p, bool isNew) async {
@@ -983,7 +1653,7 @@ class PropEditor extends StatefulWidget {
 
 class _PropEditorState extends State<PropEditor> {
   late Map<String, dynamic> p;
-  late TextEditingController num, price, owner, phone, notes;
+  late TextEditingController num, price, area, owner, phone, notes;
   late List<Uint8List> photos;
 
   @override
@@ -992,6 +1662,7 @@ class _PropEditorState extends State<PropEditor> {
     p = Map.from(widget.p);
     num = TextEditingController(text: p['number']);
     price = TextEditingController(text: p['price']);
+    area = TextEditingController(text: '${p['area'] ?? ''}');
     owner = TextEditingController(text: p['owner'] ?? '');
     phone = TextEditingController(text: p['phone']);
     notes = TextEditingController(text: p['notes']);
@@ -1002,11 +1673,16 @@ class _PropEditorState extends State<PropEditor> {
     final r = await FilePicker.platform
         .pickFiles(type: FileType.image, allowMultiple: true, withData: true);
     if (r == null) return;
-    setState(() {
-      for (final f in r.files) {
-        if (f.bytes != null) photos.add(f.bytes!);
-      }
-    });
+    final raw = [
+      for (final f in r.files)
+        if (f.bytes != null) f.bytes!
+    ];
+    if (raw.isEmpty || !mounted) return;
+    // تصغير وضغط الصور قبل حفظها (أسرع مزامنة وأقل استهلاكاً للمساحة)
+    final out = await withBusy(context, 'جارٍ تصغير الصور...',
+        () => Future.wait([for (final b in raw) compressImage(b)]));
+    if (!mounted) return;
+    setState(() => photos.addAll(out));
   }
 
   @override
@@ -1032,6 +1708,14 @@ class _PropEditorState extends State<PropEditor> {
               controller: price,
               keyboardType: TextInputType.number,
               decoration: const InputDecoration(labelText: 'السعر')),
+          TextField(
+              controller: area,
+              keyboardType: TextInputType.number,
+              decoration: InputDecoration(
+                  labelText: 'المساحة (م²)',
+                  helperText: autoArea(p) == null
+                      ? 'اتركها فارغة إن لم تعرفها'
+                      : 'اتركها فارغة لتُحسب تلقائياً من الرسم (${fmtNum(autoArea(p)!)} م²)')),
           TextField(
               controller: owner,
               decoration: const InputDecoration(labelText: 'اسم المالك')),
@@ -1069,6 +1753,7 @@ class _PropEditorState extends State<PropEditor> {
                 onPressed: () async {
                   p['number'] = num.text.trim();
                   p['price'] = price.text.trim();
+                  p['area'] = area.text.trim();
                   p['owner'] = owner.text.trim();
                   p['phone'] = phone.text.trim();
                   p['notes'] = notes.text.trim();
@@ -1154,9 +1839,10 @@ class _SettingsPageState extends State<SettingsPage> {
     final r = await FilePicker.platform
         .pickFiles(type: FileType.image, withData: true);
     if (r == null || r.files.first.bytes == null) return;
-    final bytes = r.files.first.bytes!;
     final name = await askName('');
-    if (name == null || name.isEmpty) return;
+    if (name == null || name.isEmpty || !mounted) return;
+    final bytes = await withBusy(context, 'جارٍ تجهيز الصورة...',
+        () => compressMapImage(r.files.first.bytes!));
     final img = await decodeImageFromList(bytes);
     final id = newId();
     await DB.putMap({
@@ -1209,6 +1895,51 @@ class _SettingsPageState extends State<SettingsPage> {
     if (c != null) {
       await DB.setColor(t, c.toARGB32());
       setState(() {});
+    }
+  }
+
+  Future<void> recompressAll() async {
+    if (!await confirm(context,
+        'سيتم تصغير كل الصور والخرائط المحفوظة (حتى 1600 بكسل للدور) وإعادة رفعها. الملفات القديمة تبقى في Supabase Storage حتى تحذفها يدوياً. متابعة؟')) {
+      return;
+    }
+    var saved = 0;
+    await withBusy(context, 'جارٍ تصغير الصور...', () async {
+      for (final p in DB.allProps) {
+        final old = (p['photos'] as List? ?? []).cast<Uint8List>();
+        if (old.isEmpty) continue;
+        final neu = [for (final b in old) await compressImage(b)];
+        var changed = false;
+        for (var i = 0; i < old.length; i++) {
+          if (neu[i].length < old[i].length) {
+            changed = true;
+            saved += old[i].length - neu[i].length;
+          }
+        }
+        if (changed) {
+          p['photos'] = neu;
+          await DB.putProp(p);
+        }
+      }
+      for (final m in DB.allMaps) {
+        if (m['img'] == null) continue;
+        final old = m['img'] as Uint8List;
+        final neu = await compressMapImage(old);
+        if (neu.length < old.length) {
+          final im = await decodeImageFromList(neu);
+          saved += old.length - neu.length;
+          m['img'] = neu;
+          m['w'] = im.width;
+          m['h'] = im.height;
+          await DB.putMap(m);
+        }
+      }
+    });
+    if (mounted) {
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(
+              'تم توفير ${(saved / 1048576).toStringAsFixed(1)} ميغابايت')));
     }
   }
 
@@ -1328,10 +2059,17 @@ class _SettingsPageState extends State<SettingsPage> {
               IconButton(
                   icon: const Icon(Icons.delete),
                   onPressed: () async {
-                    if (await confirm(
-                        context, 'حذف المنطقة وكل دورها؟')) {
-                      for (final p in props.where((p) => p['mapId'] == m['id'])) {
-                        await DB.delProp(p['id']);
+                    final kids = props.where((p) => p['mapId'] == m['id']).toList();
+                    final ok = kids.isEmpty
+                        ? await confirm(context,
+                            'حذف المنطقة «${m['name']}»؟ (يمكن استرجاعها من المحذوفات)')
+                        : await confirmTyped(
+                            context,
+                            'سيتم حذف المنطقة «${m['name']}» مع ${kids.length} دار. يمكن استرجاعها لاحقاً من المحذوفات.',
+                            '${m['name']}');
+                    if (ok) {
+                      for (final p in kids) {
+                        await DB.delProp(p['id'], by: m['id']);
                       }
                       await DB.delMap(m['id']);
                       setState(() {});
@@ -1356,13 +2094,29 @@ class _SettingsPageState extends State<SettingsPage> {
             trailing: IconButton(
                 icon: const Icon(Icons.delete),
                 onPressed: () async {
-                  if (await confirm(context, 'حذف هذا الدار؟')) {
+                  if (await confirm(
+                      context, 'حذف هذا الدار؟ (يمكن استرجاعها من المحذوفات)')) {
                     await DB.delProp(p['id']);
                     setState(() {});
                   }
                 }),
           ),
         const Divider(),
+        ListTile(
+            leading: const Icon(Icons.delete_sweep),
+            title: const Text('المحذوفات والتعارضات'),
+            subtitle: Text(
+                '${DB.deletedMaps.length + DB.deletedProps.length} محذوف • ${DB.conflicts.length} تعارض'),
+            onTap: () async {
+              await Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => const TrashPage()));
+              setState(() {});
+            }),
+        ListTile(
+            leading: const Icon(Icons.compress),
+            title: const Text('تصغير الصور الموجودة'),
+            subtitle: const Text('يضغط صور الدور والخرائط المحفوظة ويوفّر المساحة'),
+            onTap: recompressAll),
         ListTile(
             leading: const Icon(Icons.download),
             title: const Text('تصدير نسخة احتياطية'),
