@@ -1,10 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:file_saver/file_saver.dart';
 import 'package:flutter/material.dart';
-import 'package:hive_flutter/hive_flutter.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' show AuthException;
+import 'db.dart';
 
 const types = ['بيت', 'هيكل', 'أرض'];
 const docs = ['سند زراعي', 'تجاوز', 'أخرى'];
@@ -20,8 +22,6 @@ const typeColors = {
   'أرض': Colors.brown,
 };
 
-Map<String, dynamic> asMap(dynamic v) => Map<String, dynamic>.from(v as Map);
-String newId() => DateTime.now().microsecondsSinceEpoch.toString();
 String fmtPrice(String s) {
   final d = s.replaceAll(RegExp(r'[^0-9]'), '');
   if (d.isEmpty) return s;
@@ -37,25 +37,15 @@ const palette = <Color>[
 ];
 
 Color typeColor(String t) {
-  final v = DB.settings.get('c_$t');
-  return v == null ? (typeColors[t] ?? Colors.grey) : Color(v as int);
-}
-
-class DB {
-  static late Box maps;
-  static late Box props;
-  static late Box settings;
-  static Future<void> init() async {
-    await Hive.initFlutter();
-    maps = await Hive.openBox('maps');
-    props = await Hive.openBox('props');
-    settings = await Hive.openBox('settings');
-  }
+  final v = DB.colorOf(t);
+  return v == null ? (typeColors[t] ?? Colors.grey) : Color(v);
 }
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await DB.init();
+  await Sync.init();
+  Sync.start();
   runApp(const App());
 }
 
@@ -68,7 +58,119 @@ class App extends StatelessWidget {
         theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.teal),
         builder: (c, child) =>
             Directionality(textDirection: TextDirection.rtl, child: child!),
-        home: const Home(),
+        home: const Gate(),
+      );
+}
+
+class Gate extends StatefulWidget {
+  const Gate({super.key});
+  @override
+  State<Gate> createState() => _GateState();
+}
+
+class _GateState extends State<Gate> {
+  StreamSubscription? sub;
+  @override
+  void initState() {
+    super.initState();
+    if (Sync.enabled) {
+      sub = Sync.sb.auth.onAuthStateChange.listen((_) {
+        if (mounted) setState(() {});
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    sub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      (!Sync.enabled || Sync.signedIn) ? const Home() : const LoginPage();
+}
+
+class LoginPage extends StatefulWidget {
+  const LoginPage({super.key});
+  @override
+  State<LoginPage> createState() => _LoginPageState();
+}
+
+class _LoginPageState extends State<LoginPage> {
+  final email = TextEditingController(), pass = TextEditingController();
+  String? err;
+  bool busy = false;
+
+  Future<void> go() async {
+    setState(() {
+      busy = true;
+      err = null;
+    });
+    try {
+      await Sync.signIn(email.text.trim(), pass.text);
+      Sync.kick();
+    } on AuthException {
+      err = 'البريد أو كلمة السر غير صحيحة';
+    } catch (_) {
+      err = 'تعذر الاتصال بالإنترنت';
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        body: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 380),
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text('خريطة المكتب العقاري',
+                    style: Theme.of(context).textTheme.titleLarge),
+                const SizedBox(height: 16),
+                TextField(
+                    controller: email,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: const InputDecoration(labelText: 'البريد')),
+                TextField(
+                    controller: pass,
+                    obscureText: true,
+                    onSubmitted: (_) => go(),
+                    decoration: const InputDecoration(labelText: 'كلمة السر')),
+                if (err != null)
+                  Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(err!, style: const TextStyle(color: Colors.red))),
+                const SizedBox(height: 16),
+                FilledButton(
+                    onPressed: busy ? null : go,
+                    child: Text(busy ? '...' : 'دخول')),
+              ]),
+            ),
+          ),
+        ),
+      );
+}
+
+class SyncIcon extends StatelessWidget {
+  const SyncIcon({super.key});
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<String>(
+        valueListenable: Sync.status,
+        builder: (_, s, __) => IconButton(
+          tooltip: s == 'ok'
+              ? 'متزامن'
+              : s == 'syncing'
+                  ? 'جارٍ المزامنة'
+                  : 'غير متصل - سيزامن لاحقاً',
+          icon: Icon(s == 'ok'
+              ? Icons.cloud_done
+              : s == 'syncing'
+                  ? Icons.cloud_sync
+                  : Icons.cloud_off),
+          onPressed: Sync.kick,
+        ),
       );
 }
 
@@ -130,6 +232,22 @@ class Home extends StatefulWidget {
 }
 
 class _HomeState extends State<Home> {
+  void _r() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    Sync.changes.addListener(_r);
+  }
+
+  @override
+  void dispose() {
+    Sync.changes.removeListener(_r);
+    super.dispose();
+  }
+
   String? mapId, fitFor;
   bool draw = false, byType = true;
   final f = Filt();
@@ -137,15 +255,14 @@ class _HomeState extends State<Home> {
   Size vp = Size.zero;
   Offset? a, b;
 
-  List<Map<String, dynamic>> get maps => DB.maps.values.map(asMap).toList();
+  List<Map<String, dynamic>> get maps => DB.allMaps;
   Map<String, dynamic>? get cur {
     final l = maps;
     if (l.isEmpty) return null;
     return l.firstWhere((e) => e['id'] == mapId, orElse: () => l.first);
   }
 
-  List<Map<String, dynamic>> get props => DB.props.values
-      .map(asMap)
+  List<Map<String, dynamic>> get props => DB.allProps
       .where((p) => p['mapId'] == cur?['id'])
       .toList();
 
@@ -304,7 +421,7 @@ class _HomeState extends State<Home> {
                             onPressed: () async {
                               Navigator.pop(c);
                               if (await confirm(context, 'حذف هذا الدار؟')) {
-                                await DB.props.delete(p['id']);
+                                await DB.delProp(p['id']);
                                 setState(() {});
                               }
                             },
@@ -342,6 +459,7 @@ class _HomeState extends State<Home> {
               icon: const Icon(Icons.add_box_outlined),
               selectedIcon: const Icon(Icons.add_box),
               onPressed: m == null ? null : () => setState(() => draw = !draw)),
+          if (Sync.enabled) const SyncIcon(),
           IconButton(
               tooltip: 'بحث وفلترة',
               icon: Badge(
@@ -667,7 +785,7 @@ class _PropEditorState extends State<PropEditor> {
                   p['phone'] = phone.text.trim();
                   p['notes'] = notes.text.trim();
                   p['photos'] = photos;
-                  await DB.props.put(p['id'], p);
+                  await DB.putProp(p);
                   if (mounted) Navigator.pop(context);
                 },
                 child: const Text('حفظ')),
@@ -691,6 +809,22 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  void _r() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    Sync.changes.addListener(_r);
+  }
+
+  @override
+  void dispose() {
+    Sync.changes.removeListener(_r);
+    super.dispose();
+  }
+
   Future<String?> askName(String init) async {
     final t = TextEditingController(text: init);
     return showDialog<String>(
@@ -715,7 +849,7 @@ class _SettingsPageState extends State<SettingsPage> {
     if (name == null || name.isEmpty) return;
     final img = await decodeImageFromList(bytes);
     final id = newId();
-    await DB.maps.put(id, {
+    await DB.putMap({
       'id': id,
       'name': name,
       'img': bytes,
@@ -746,7 +880,7 @@ class _SettingsPageState extends State<SettingsPage> {
               ]),
             ));
     if (c != null) {
-      await DB.settings.put('c_$t', c.toARGB32());
+      await DB.setColor(t, c.toARGB32());
       setState(() {});
     }
   }
@@ -754,11 +888,11 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> export() async {
     final data = {
       'maps': [
-        for (final m in DB.maps.values.map(asMap))
+        for (final m in DB.allMaps)
           {...m, 'img': base64Encode(m['img'] as Uint8List)}
       ],
       'props': [
-        for (final p in DB.props.values.map(asMap))
+        for (final p in DB.allProps)
           {
             ...p,
             'photos': [
@@ -784,14 +918,14 @@ class _SettingsPageState extends State<SettingsPage> {
       for (final m in d['maps']) {
         final x = asMap(m);
         x['img'] = base64Decode(x['img']);
-        await DB.maps.put(x['id'], x);
+        await DB.putMap(x);
       }
       for (final p in d['props']) {
         final x = asMap(p);
         x['photos'] = [
           for (final s in (x['photos'] as List)) base64Decode(s as String)
         ];
-        await DB.props.put(x['id'], x);
+        await DB.putProp(x);
       }
       setState(() {});
       if (mounted) {
@@ -808,13 +942,34 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final maps = DB.maps.values.map(asMap).toList();
-    final props = DB.props.values.map(asMap).toList();
+    final maps = DB.allMaps;
+    final props = DB.allProps;
     String mapName(String id) =>
         maps.firstWhere((m) => m['id'] == id, orElse: () => {'name': '?'})['name'];
     return Scaffold(
       appBar: AppBar(title: const Text('الإعدادات')),
       body: ListView(children: [
+        if (Sync.enabled) ...[
+          ListTile(
+              leading: const Icon(Icons.sync),
+              title: const Text('مزامنة الآن'),
+              subtitle: ValueListenableBuilder<String>(
+                  valueListenable: Sync.status,
+                  builder: (_, s, __) => Text(s == 'ok'
+                      ? 'كل البيانات متزامنة'
+                      : s == 'syncing'
+                          ? 'جارٍ المزامنة...'
+                          : 'لا يوجد اتصال - ${DB.dirty.length} تغيير بانتظار المزامنة')),
+              onTap: Sync.kick),
+          ListTile(
+              leading: const Icon(Icons.logout),
+              title: const Text('تسجيل الخروج'),
+              onTap: () async {
+                await Sync.signOut();
+                if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
+              }),
+          const Divider(),
+        ],
         const ListTile(title: Text('ألوان التظليل (حسب النوع)')),
         for (final t in types)
           ListTile(
@@ -839,7 +994,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     final n = await askName(m['name']);
                     if (n != null && n.isNotEmpty) {
                       m['name'] = n;
-                      await DB.maps.put(m['id'], m);
+                      await DB.putMap(m);
                       setState(() {});
                     }
                   }),
@@ -849,9 +1004,9 @@ class _SettingsPageState extends State<SettingsPage> {
                     if (await confirm(
                         context, 'حذف المنطقة وكل دورها؟')) {
                       for (final p in props.where((p) => p['mapId'] == m['id'])) {
-                        await DB.props.delete(p['id']);
+                        await DB.delProp(p['id']);
                       }
-                      await DB.maps.delete(m['id']);
+                      await DB.delMap(m['id']);
                       setState(() {});
                     }
                   }),
@@ -875,7 +1030,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 icon: const Icon(Icons.delete),
                 onPressed: () async {
                   if (await confirm(context, 'حذف هذا الدار؟')) {
-                    await DB.props.delete(p['id']);
+                    await DB.delProp(p['id']);
                     setState(() {});
                   }
                 }),
