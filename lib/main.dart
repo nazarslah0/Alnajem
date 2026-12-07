@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:file_saver/file_saver.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart' show LatLng;
 import 'package:supabase_flutter/supabase_flutter.dart' show AuthException;
 import 'db.dart';
 
@@ -40,6 +42,49 @@ Color typeColor(String t) {
   final v = DB.colorOf(t);
   return v == null ? (typeColors[t] ?? Colors.grey) : Color(v);
 }
+
+// ---------------------------------------------------------------- الصورة الجوية المباشرة
+const layerNames = ['قمر صناعي', 'قمر صناعي + أسماء', 'خريطة شوارع'];
+const _esriImagery =
+    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const _esriLabels =
+    'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
+const _osm = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const _pkg = 'com.example.real_estate_map';
+
+/// طبقات الخريطة الحية: 0 قمر صناعي، 1 قمر صناعي مع أسماء، 2 شوارع
+List<Widget> baseLayers(int layer) => [
+      if (layer == 2)
+        TileLayer(
+            urlTemplate: _osm, userAgentPackageName: _pkg, maxNativeZoom: 19)
+      else ...[
+        TileLayer(
+            urlTemplate: _esriImagery,
+            userAgentPackageName: _pkg,
+            maxNativeZoom: 19),
+        if (layer == 1)
+          TileLayer(
+              urlTemplate: _esriLabels,
+              userAgentPackageName: _pkg,
+              maxNativeZoom: 18),
+      ],
+      const SimpleAttributionWidget(
+          source: Text('Esri, Maxar, Earthstar Geographics, OpenStreetMap')),
+    ];
+
+Widget layerMenu(int cur, ValueChanged<int> on) => PopupMenuButton<int>(
+      tooltip: 'نوع العرض',
+      icon: const Icon(Icons.layers),
+      initialValue: cur,
+      onSelected: on,
+      itemBuilder: (_) => [
+        for (var i = 0; i < layerNames.length; i++)
+          PopupMenuItem(value: i, child: Text(layerNames[i]))
+      ],
+    );
+
+const _liveInteraction =
+    InteractionOptions(flags: InteractiveFlag.all & ~InteractiveFlag.rotate);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -272,6 +317,9 @@ class _HomeState extends State<Home> {
       ..scale(s);
   }
   bool draw = false, byType = true;
+  MapController? lmc;
+  String? lmcFor;
+  int layer = 0;
   final f = Filt();
   final tc = TransformationController();
   Size vp = Size.zero;
@@ -545,6 +593,7 @@ class _HomeState extends State<Home> {
   }
 
   Widget viewer(Map<String, dynamic> m) {
+    if (m['kind'] == 'live') return liveViewer(m);
     final w = (m['w'] as num).toDouble(), h = (m['h'] as num).toDouble();
     final ps = props;
     return LayoutBuilder(builder: (c, box) {
@@ -631,33 +680,170 @@ class _HomeState extends State<Home> {
     });
   }
 
-  Widget rect(Map<String, dynamic> p, double w, double h, double sc) {
+  /// صندوق الدار الملوّن (مشترك بين الخريطة الصورة والصورة الجوية)
+  Widget? propBody(Map<String, dynamic> p, double border) {
     final ok = f.match(p);
-    if (!ok && f.hideOthers) return const SizedBox.shrink();
+    if (!ok && f.hideOthers) return null;
     final col = (byType ? typeColor(p['type']) : statusColors[p['status']]) ??
         Colors.grey;
+    return GestureDetector(
+      onTap: draw ? null : () => details(p),
+      child: Opacity(
+        opacity: ok ? 1 : .12,
+        child: Container(
+          decoration: BoxDecoration(
+              color: col.withOpacity(.35),
+              border: Border.all(color: col, width: border)),
+          alignment: Alignment.center,
+          child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text('${p['number']}',
+                  style: const TextStyle(fontWeight: FontWeight.bold))),
+        ),
+      ),
+    );
+  }
+
+  Widget rect(Map<String, dynamic> p, double w, double h, double sc) {
+    final body = propBody(p, 2 / sc);
+    if (body == null) return const SizedBox.shrink();
     return Positioned(
       left: (p['x'] as num) * w,
       top: (p['y'] as num) * h,
       width: (p['w'] as num) * w,
       height: (p['h'] as num) * h,
-      child: GestureDetector(
-        onTap: draw ? null : () => details(p),
-        child: Opacity(
-          opacity: ok ? 1 : .12,
-          child: Container(
-            decoration: BoxDecoration(
-                color: col.withOpacity(.35),
-                border: Border.all(color: col, width: 2 / sc)),
-            alignment: Alignment.center,
-            child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text('${p['number']}',
-                    style: const TextStyle(fontWeight: FontWeight.bold))),
+      child: body,
+    );
+  }
+
+  // ---------------- الصورة الجوية المباشرة
+  Widget liveViewer(Map<String, dynamic> m) {
+    if (lmcFor != m['id']) {
+      lmc = MapController();
+      lmcFor = m['id'];
+    }
+    final mc = lmc!;
+    final c0 = LatLng((m['lat'] as num).toDouble(), (m['lng'] as num).toDouble());
+    final z0 = (m['zoom'] as num).toDouble();
+    final ps = props;
+    void liveZoom(double dz) {
+      final cam = mc.camera;
+      mc.move(cam.center, math.max(3.0, math.min(21.0, cam.zoom + dz)));
+    }
+
+    return Stack(children: [
+      FlutterMap(
+        key: ValueKey(m['id']),
+        mapController: mc,
+        options: MapOptions(
+          initialCenter: c0,
+          initialZoom: z0,
+          minZoom: 3,
+          maxZoom: 21,
+          interactionOptions: _liveInteraction,
+        ),
+        children: [
+          ...baseLayers(layer),
+          // مستطيلات الدور تتبع الخريطة عند التحريك والتكبير
+          Builder(builder: (ctx) {
+            final cam = MapCamera.of(ctx);
+            return Stack(children: [for (final p in ps) liveRect(p, cam)]);
+          }),
+        ],
+      ),
+      if (draw)
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanStart: (d) => setState(() {
+              a = d.localPosition;
+              b = d.localPosition;
+            }),
+            onPanUpdate: (d) => setState(() => b = d.localPosition),
+            onPanEnd: (_) => finishLive(m, mc),
           ),
         ),
+      if (draw && a != null && b != null)
+        Positioned.fromRect(
+          rect: Rect.fromPoints(a!, b!),
+          child: IgnorePointer(
+              child: Container(
+                  decoration: BoxDecoration(
+                      color: Colors.blue.withOpacity(.25),
+                      border: Border.all(color: Colors.blue, width: 3)))),
+        ),
+      Positioned(
+        left: 8,
+        bottom: 8,
+        child: Column(children: [
+          Material(
+              elevation: 3,
+              shape: const CircleBorder(),
+              child: layerMenu(layer, (v) => setState(() => layer = v))),
+          const SizedBox(height: 6),
+          FloatingActionButton.small(
+              heroTag: 'lc',
+              tooltip: 'العودة للمنطقة',
+              onPressed: () => mc.move(c0, z0),
+              child: const Icon(Icons.center_focus_strong)),
+          const SizedBox(height: 6),
+          FloatingActionButton.small(
+              heroTag: 'li',
+              onPressed: () => liveZoom(1),
+              child: const Icon(Icons.add)),
+          const SizedBox(height: 6),
+          FloatingActionButton.small(
+              heroTag: 'lo',
+              onPressed: () => liveZoom(-1),
+              child: const Icon(Icons.remove)),
+        ]),
       ),
-    );
+    ]);
+  }
+
+  Widget liveRect(Map<String, dynamic> p, MapCamera cam) {
+    if (p['lat1'] == null) return const SizedBox.shrink();
+    final body = propBody(p, 2);
+    if (body == null) return const SizedBox.shrink();
+    final o1 = cam.latLngToScreenOffset(LatLng(
+        (p['lat1'] as num).toDouble(), (p['lng1'] as num).toDouble()));
+    final o2 = cam.latLngToScreenOffset(LatLng(
+        (p['lat2'] as num).toDouble(), (p['lng2'] as num).toDouble()));
+    return Positioned.fromRect(rect: Rect.fromPoints(o1, o2), child: body);
+  }
+
+  Map<String, dynamic> blankProp(String mapId) => <String, dynamic>{
+        'id': newId(),
+        'mapId': mapId,
+        'x': 0.0,
+        'y': 0.0,
+        'w': 0.0,
+        'h': 0.0,
+        'number': '',
+        'type': types[0],
+        'doc': docs[0],
+        'status': statuses[0],
+        'price': '',
+        'owner': '',
+        'phone': '',
+        'notes': '',
+        'photos': <Uint8List>[],
+      };
+
+  Future<void> finishLive(Map<String, dynamic> m, MapController mc) async {
+    if (a == null || b == null) return;
+    final pa = a!, pb = b!;
+    setState(() => a = b = null);
+    if ((pa.dx - pb.dx).abs() < 6 || (pa.dy - pb.dy).abs() < 6) return;
+    final cam = mc.camera;
+    final l1 = cam.screenOffsetToLatLng(pa), l2 = cam.screenOffsetToLatLng(pb);
+    final p = blankProp(m['id'])
+      ..['lat1'] = math.max(l1.latitude, l2.latitude)
+      ..['lng1'] = math.min(l1.longitude, l2.longitude)
+      ..['lat2'] = math.min(l1.latitude, l2.latitude)
+      ..['lng2'] = math.max(l1.longitude, l2.longitude);
+    await showEditor(context, p, true);
+    setState(() => draw = false);
   }
 
   Future<void> finishDraw(Map<String, dynamic> m, double w, double h) async {
@@ -665,23 +851,11 @@ class _HomeState extends State<Home> {
     final r = Rect.fromPoints(a!, b!).intersect(Rect.fromLTWH(0, 0, w, h));
     setState(() => a = b = null);
     if (r.width < 6 || r.height < 6) return;
-    final p = <String, dynamic>{
-      'id': newId(),
-      'mapId': m['id'],
-      'x': r.left / w,
-      'y': r.top / h,
-      'w': r.width / w,
-      'h': r.height / h,
-      'number': '',
-      'type': types[0],
-      'doc': docs[0],
-      'status': statuses[0],
-      'price': '',
-      'owner': '',
-      'phone': '',
-      'notes': '',
-      'photos': <Uint8List>[],
-    };
+    final p = blankProp(m['id'])
+      ..['x'] = r.left / w
+      ..['y'] = r.top / h
+      ..['w'] = r.width / w
+      ..['h'] = r.height / h;
     await showEditor(context, p, true);
     setState(() => draw = false);
   }
@@ -869,6 +1043,28 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> addMap() async {
+    final kind = await showModalBottomSheet<String>(
+        context: context,
+        builder: (c) => SafeArea(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                ListTile(
+                    leading: const Icon(Icons.image),
+                    title: const Text('صورة خريطة من الجهاز'),
+                    subtitle: const Text('ارفع صورة خريطة وحدد عليها'),
+                    onTap: () => Navigator.pop(c, 'image')),
+                ListTile(
+                    leading: const Icon(Icons.satellite_alt),
+                    title: const Text('صورة جوية مباشرة'),
+                    subtitle: const Text(
+                        'قمر صناعي: تحرك وكبّر وحدد عليه (يحتاج إنترنت)'),
+                    onTap: () => Navigator.pop(c, 'live')),
+              ]),
+            ));
+    if (kind == 'image') await addImageMap();
+    if (kind == 'live') await addLiveMap();
+  }
+
+  Future<void> addImageMap() async {
     final r = await FilePicker.platform
         .pickFiles(type: FileType.image, withData: true);
     if (r == null || r.files.first.bytes == null) return;
@@ -883,6 +1079,23 @@ class _SettingsPageState extends State<SettingsPage> {
       'img': bytes,
       'w': img.width,
       'h': img.height,
+    });
+    setState(() {});
+  }
+
+  Future<void> addLiveMap() async {
+    final r = await Navigator.push<Map<String, dynamic>>(
+        context, MaterialPageRoute(builder: (_) => const LivePicker()));
+    if (r == null || !mounted) return;
+    final name = await askName('');
+    if (name == null || name.isEmpty) return;
+    await DB.putMap({
+      'id': newId(),
+      'name': name,
+      'kind': 'live',
+      'lat': r['lat'],
+      'lng': r['lng'],
+      'zoom': r['zoom'],
     });
     setState(() {});
   }
@@ -917,7 +1130,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final data = {
       'maps': [
         for (final m in DB.allMaps)
-          {...m, 'img': base64Encode(m['img'] as Uint8List)}
+          {...m, if (m['img'] != null) 'img': base64Encode(m['img'] as Uint8List)}
       ],
       'props': [
         for (final p in DB.allProps)
@@ -945,7 +1158,7 @@ class _SettingsPageState extends State<SettingsPage> {
       final d = jsonDecode(utf8.decode(r.files.first.bytes!));
       for (final m in d['maps']) {
         final x = asMap(m);
-        x['img'] = base64Decode(x['img']);
+        if (x['img'] is String) x['img'] = base64Decode(x['img'] as String);
         await DB.putMap(x);
       }
       for (final p in d['props']) {
@@ -1011,7 +1224,7 @@ class _SettingsPageState extends State<SettingsPage> {
         const ListTile(title: Text('المناطق (الخرائط)')),
         for (final m in maps)
           ListTile(
-            leading: const Icon(Icons.map),
+            leading: Icon(m['kind'] == 'live' ? Icons.satellite_alt : Icons.map),
             title: Text(m['name']),
             subtitle: Text(
                 '${props.where((p) => p['mapId'] == m['id']).length} دار'),
@@ -1075,4 +1288,89 @@ class _SettingsPageState extends State<SettingsPage> {
       ]),
     );
   }
+}
+
+// ---------------------------------------------------------------- اختيار منطقة الصورة الجوية
+class LivePicker extends StatefulWidget {
+  const LivePicker({super.key});
+  @override
+  State<LivePicker> createState() => _LivePickerState();
+}
+
+class _LivePickerState extends State<LivePicker> {
+  final mc = MapController();
+  int layer = 1;
+
+  Future<void> goCoords() async {
+    final t = TextEditingController();
+    final s = await showDialog<String>(
+        context: context,
+        builder: (c) => AlertDialog(
+              title: const Text('الانتقال لإحداثيات'),
+              content: TextField(
+                  controller: t,
+                  autofocus: true,
+                  textDirection: TextDirection.ltr,
+                  decoration: const InputDecoration(
+                      hintText: '31.9961, 44.3148',
+                      helperText: 'الصق الإحداثيات من خرائط جوجل')),
+              actions: [
+                FilledButton(
+                    onPressed: () => Navigator.pop(c, t.text),
+                    child: const Text('انتقال'))
+              ],
+            ));
+    if (s == null) return;
+    final m = RegExp(r'(-?\d+(?:\.\d+)?)\s*[,،\s]\s*(-?\d+(?:\.\d+)?)')
+        .firstMatch(s);
+    if (m == null) return;
+    final la = double.parse(m[1]!), ln = double.parse(m[2]!);
+    if (la.abs() > 90 || ln.abs() > 180) return;
+    mc.move(LatLng(la, ln), 17);
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+          title: const Text('حرّك الخريطة إلى المنطقة'),
+          actions: [
+            IconButton(
+                tooltip: 'إحداثيات',
+                icon: const Icon(Icons.pin_drop),
+                onPressed: goCoords),
+            layerMenu(layer, (v) => setState(() => layer = v)),
+          ],
+        ),
+        body: Stack(children: [
+          FlutterMap(
+            mapController: mc,
+            options: const MapOptions(
+              initialCenter: LatLng(33.2, 43.7),
+              initialZoom: 6,
+              minZoom: 3,
+              maxZoom: 21,
+              interactionOptions: _liveInteraction,
+            ),
+            children: baseLayers(layer),
+          ),
+          const IgnorePointer(
+              child: Center(child: Icon(Icons.add, size: 36, color: Colors.red))),
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 16,
+            child: FilledButton.icon(
+                onPressed: () {
+                  final c = mc.camera;
+                  Navigator.pop(context, {
+                    'lat': c.center.latitude,
+                    'lng': c.center.longitude,
+                    'zoom': c.zoom,
+                  });
+                },
+                icon: const Icon(Icons.check),
+                label: const Text('اعتماد هذه المنطقة')),
+          ),
+        ]),
+      );
 }
