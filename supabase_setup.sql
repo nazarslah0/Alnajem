@@ -21,6 +21,21 @@ drop trigger if exists records_ts on public.records;
 create trigger records_ts before insert or update on public.records
   for each row execute function public.set_server_ts();
 
+-- حماية من الكتابة فوق نسخة أحدث (جهاز كان بلا إنترنت ثم رفع تعديلاً قديماً):
+-- التحديث الأقدم يُتجاهل. (اسم الزناد يسبق records_ts أبجدياً فيعمل أولاً)
+create or replace function public.keep_newest() returns trigger as $$
+begin
+  if new.updated_at < old.updated_at then
+    return null;
+  end if;
+  return new;
+end;
+$$ language plpgsql;
+
+drop trigger if exists records_newest on public.records;
+create trigger records_newest before update on public.records
+  for each row execute function public.keep_newest();
+
 create index if not exists records_server_ts_idx on public.records (server_ts);
 
 -- صلاحيات الوصول عبر الـ API (ضرورية إذا لم يُفعَّل خيار Grant API access عند إنشاء المشروع)
