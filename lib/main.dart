@@ -30,6 +30,24 @@ const typeColors = {
   'أرض': Colors.brown,
 };
 
+/// أنواع المعالم: الأيقونة واللون
+const poiIcons = <String, IconData>{
+  'جامع': Icons.mosque,
+  'ملعب': Icons.stadium,
+  'مستشفى': Icons.local_hospital,
+  'مدرسة': Icons.school,
+  'سوق': Icons.storefront,
+  'أخرى': Icons.place,
+};
+const poiColors = <String, Color>{
+  'جامع': Colors.green,
+  'ملعب': Colors.orange,
+  'مستشفى': Colors.red,
+  'مدرسة': Colors.indigo,
+  'سوق': Colors.teal,
+  'أخرى': Colors.blueGrey,
+};
+
 String fmtPrice(String s) {
   final d = s.replaceAll(RegExp(r'[^0-9]'), '');
   if (d.isEmpty) return s;
@@ -359,6 +377,8 @@ class _HomeState extends State<Home> {
   List<Offset> editPts = [];
   bool editRect = true;
   String? hl; // الدار المميّزة بعد الانتقال إليها
+  String? hlPoi; // المعلم المميّز بعد الانتقال إليه
+  Map<String, dynamic>? placing; // معلم ينتظر تحديد موقعه بالضغط على الخريطة
   Timer? hlT;
   Map<String, dynamic>? focusP;
   int focusN = 0;
@@ -435,7 +455,10 @@ class _HomeState extends State<Home> {
     editP = null;
     editPts = [];
     focusP = null;
+    placing = null;
   }
+
+  bool get busyTool => draw || editP != null || placing != null;
 
   void zoom(double k) {
     final p = tc.toScene(Offset(vp.width / 2, vp.height / 2));
@@ -525,12 +548,32 @@ class _HomeState extends State<Home> {
               ),
             ));
     setState(() {});
-    if (applied && f.active && mounted) showResults();
+    if (applied && f.active && mounted) {
+      final res = DB.allProps.where(f.match).toList();
+      final pres = poiMatches();
+      final exact = f.q.isEmpty
+          ? <Map<String, dynamic>>[]
+          : res.where((p) => '${p['number']}' == f.q).toList();
+      // نتيجة واحدة (أو رقم دار مطابق تماماً): يذهب إليها مباشرة
+      if (exact.length == 1) {
+        goToProp(exact.first);
+      } else if (res.length + pres.length == 1) {
+        res.isNotEmpty ? goToProp(res.first) : goToPoi(pres.first);
+      } else {
+        showResults();
+      }
+    }
   }
+
+  /// معالم يطابق اسمها نص البحث
+  List<Map<String, dynamic>> poiMatches() => f.q.isEmpty
+      ? []
+      : DB.allPois.where((x) => '${x['name']}'.contains(f.q)).toList();
 
   /// قائمة نتائج الفلترة (من كل المناطق). الضغط على نتيجة ينقل الخريطة إليها.
   void showResults() {
     final res = DB.allProps.where(f.match).toList();
+    final pres = poiMatches();
     showModalBottomSheet(
         context: context,
         isScrollControlled: true,
@@ -541,18 +584,34 @@ class _HomeState extends State<Home> {
               builder: (_, sc) => Column(children: [
                 Padding(
                   padding: const EdgeInsets.all(12),
-                  child: Text('النتائج (${res.length})',
+                  child: Text('النتائج (${res.length + pres.length})',
                       style: Theme.of(context).textTheme.titleMedium),
                 ),
                 const Divider(height: 1),
                 Expanded(
-                  child: res.isEmpty
-                      ? const Center(child: Text('لا توجد دور مطابقة'))
+                  child: res.isEmpty && pres.isEmpty
+                      ? const Center(child: Text('لا توجد نتائج مطابقة'))
                       : ListView.builder(
                           controller: sc,
-                          itemCount: res.length,
+                          itemCount: pres.length + res.length,
                           itemBuilder: (_, i) {
-                            final p = res[i];
+                            if (i < pres.length) {
+                              final x = pres[i];
+                              return ListTile(
+                                leading: CircleAvatar(
+                                    backgroundColor: poiColors[x['type']],
+                                    child: Icon(poiIcons[x['type']],
+                                        color: Colors.white)),
+                                title: Text('${x['name']}'),
+                                subtitle: Text('${x['type']} • معلم'),
+                                trailing: const Icon(Icons.chevron_left),
+                                onTap: () {
+                                  Navigator.pop(c);
+                                  goToPoi(x);
+                                },
+                              );
+                            }
+                            final p = res[i - pres.length];
                             return ListTile(
                               leading: Icon(Icons.square,
                                   color: byType
@@ -575,24 +634,345 @@ class _HomeState extends State<Home> {
   }
 
   /// ينتقل إلى الدار (حتى لو كانت في منطقة أخرى) ويميّزها لثوانٍ
-  void goToProp(Map<String, dynamic> p) {
-    final m = maps.firstWhere((x) => x['id'] == p['mapId'], orElse: () => {});
+  void goToProp(Map<String, dynamic> p) =>
+      goToTarget(p['mapId'] as String, p, propId: p['id']);
+
+  /// ينتقل إلى المعلم مباشرة. معالم الصورة الجوية تظهر في كل الخرائط الحية.
+  void goToPoi(Map<String, dynamic> x) {
+    if (x['lat'] != null) {
+      Map<String, dynamic>? m = cur;
+      if (m == null || m['kind'] != 'live') {
+        final live = maps.where((e) => e['kind'] == 'live').toList();
+        m = live.isEmpty ? null : live.first;
+      }
+      if (m == null) return snack('لا توجد خريطة جوية لعرض المعلم');
+      goToTarget(m['id'] as String, {
+        'lat1': x['lat'],
+        'lng1': x['lng'],
+        'lat2': x['lat'],
+        'lng2': x['lng'],
+      }, poiId: x['id']);
+    } else {
+      goToTarget(x['mapId'] as String,
+          {'x': x['x'], 'y': x['y'], 'w': 0.0, 'h': 0.0},
+          poiId: x['id']);
+    }
+  }
+
+  void goToTarget(String targetMap, Map<String, dynamic> target,
+      {String? propId, String? poiId}) {
+    final m = maps.firstWhere((x) => x['id'] == targetMap, orElse: () => {});
     if (m.isEmpty) return;
+    final pseudo = Map<String, dynamic>.from(target)..['mapId'] = targetMap;
     setState(() {
       resetTools();
-      mapId = p['mapId'];
-      hl = p['id'];
-      focusP = p;
+      mapId = targetMap;
+      hl = propId;
+      hlPoi = poiId;
+      focusP = pseudo;
       focusN++;
     });
     if (m['kind'] != 'live' && fitFor == m['id']) {
       tc.value =
-          focusM(p, (m['w'] as num).toDouble(), (m['h'] as num).toDouble());
+          focusM(pseudo, (m['w'] as num).toDouble(), (m['h'] as num).toDouble());
     }
     hlT?.cancel();
     hlT = Timer(const Duration(seconds: 5), () {
-      if (mounted) setState(() => hl = null);
+      if (mounted) {
+        setState(() {
+          hl = null;
+          hlPoi = null;
+        });
+      }
     });
+  }
+
+  // ---------------- المعالم
+  Future<Map<String, String>?> poiDialog(
+      {String title = 'إضافة معلم',
+      String name = '',
+      String type = 'جامع',
+      String ok = 'تحديد الموقع على الخريطة'}) async {
+    final nameC = TextEditingController(text: name);
+    var t = type;
+    return showDialog<Map<String, String>>(
+        context: context,
+        builder: (_) => StatefulBuilder(
+              builder: (d, set) => AlertDialog(
+                title: Text(title),
+                content: SingleChildScrollView(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    TextField(
+                        controller: nameC,
+                        autofocus: true,
+                        decoration: const InputDecoration(
+                            labelText: 'اسم المعلم (مثال: جامع الرحمن)')),
+                    const SizedBox(height: 12),
+                    Wrap(spacing: 6, runSpacing: 4, children: [
+                      for (final e in poiIcons.entries)
+                        ChoiceChip(
+                            avatar: Icon(e.value, size: 18, color: poiColors[e.key]),
+                            label: Text(e.key),
+                            selected: t == e.key,
+                            onSelected: (_) => set(() => t = e.key)),
+                    ]),
+                  ]),
+                ),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(d),
+                      child: const Text('إلغاء')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(d, {
+                            'name': nameC.text.trim().isEmpty ? t : nameC.text.trim(),
+                            'type': t,
+                          }),
+                      child: Text(ok)),
+                ],
+              ),
+            ));
+  }
+
+  /// يسأل عن الاسم والنوع ثم ينتظر الضغط على الخريطة لتحديد الموقع
+  Future<void> addPoi() async {
+    final r = await poiDialog();
+    if (r == null || !mounted) return;
+    setState(() {
+      resetTools();
+      placing = {'id': newId(), 'name': r['name'], 'type': r['type']};
+    });
+  }
+
+  Future<void> placeLive(LatLng ll) async {
+    final p = Map<String, dynamic>.from(placing!)
+      ..['lat'] = ll.latitude
+      ..['lng'] = ll.longitude
+      ..remove('mapId')
+      ..remove('x')
+      ..remove('y');
+    await DB.putPoi(p);
+    if (mounted) {
+      setState(() {
+        placing = null;
+        hlPoi = p['id'];
+      });
+    }
+  }
+
+  Future<void> placeImage(String mapId, double x, double y) async {
+    final p = Map<String, dynamic>.from(placing!)
+      ..['mapId'] = mapId
+      ..['x'] = x
+      ..['y'] = y
+      ..remove('lat')
+      ..remove('lng');
+    await DB.putPoi(p);
+    if (mounted) {
+      setState(() {
+        placing = null;
+        hlPoi = p['id'];
+      });
+    }
+  }
+
+  /// قائمة المعالم: الضغط على معلم ينقل الخريطة إلى موقعه مباشرة
+  void showPlaces() {
+    var q = '';
+    String? tf;
+    showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        builder: (c) => StatefulBuilder(builder: (c, set) {
+              final list = DB.allPois
+                  .where((x) =>
+                      (tf == null || x['type'] == tf) &&
+                      (q.isEmpty || '${x['name']}'.contains(q)))
+                  .toList();
+              return DraggableScrollableSheet(
+                expand: false,
+                initialChildSize: .65,
+                maxChildSize: .92,
+                builder: (_, sc) => Column(children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+                    child: Row(children: [
+                      Expanded(
+                          child: TextField(
+                              onChanged: (v) => set(() => q = v.trim()),
+                              decoration: const InputDecoration(
+                                  prefixIcon: Icon(Icons.search),
+                                  hintText: 'ابحث عن معلم',
+                                  isDense: true))),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                          onPressed: () {
+                            Navigator.pop(c);
+                            addPoi();
+                          },
+                          icon: const Icon(Icons.add_location_alt),
+                          label: const Text('إضافة')),
+                    ]),
+                  ),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Row(children: [
+                      for (final t in [null, ...poiIcons.keys])
+                        Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: ChoiceChip(
+                              label: Text(t ?? 'الكل'),
+                              selected: tf == t,
+                              onSelected: (_) => set(() => tf = t)),
+                        ),
+                    ]),
+                  ),
+                  const Divider(height: 1),
+                  Expanded(
+                    child: list.isEmpty
+                        ? const Center(
+                            child: Text('لا توجد معالم. أضف جامعاً أو ملعباً أو مستشفى'))
+                        : ListView.builder(
+                            controller: sc,
+                            itemCount: list.length,
+                            itemBuilder: (_, i) {
+                              final x = list[i];
+                              return ListTile(
+                                leading: CircleAvatar(
+                                    backgroundColor: poiColors[x['type']],
+                                    child: Icon(poiIcons[x['type']],
+                                        color: Colors.white)),
+                                title: Text('${x['name']}'),
+                                subtitle: Text(
+                                    '${x['type']}${x['mapId'] != null ? ' • ${mapNameOf(x['mapId'])}' : ''}'),
+                                trailing: const Icon(Icons.chevron_left),
+                                onTap: () {
+                                  Navigator.pop(c);
+                                  goToPoi(x);
+                                },
+                              );
+                            },
+                          ),
+                  ),
+                ]),
+              );
+            }));
+  }
+
+  void poiSheet(Map<String, dynamic> x) {
+    showModalBottomSheet(
+        context: context,
+        builder: (c) => SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(children: [
+                        CircleAvatar(
+                            backgroundColor: poiColors[x['type']],
+                            child: Icon(poiIcons[x['type']], color: Colors.white)),
+                        const SizedBox(width: 12),
+                        Expanded(
+                            child: Text('${x['name']}',
+                                style: Theme.of(context).textTheme.titleLarge)),
+                      ]),
+                      Text('${x['type']}',
+                          style: const TextStyle(color: Colors.grey)),
+                      const SizedBox(height: 12),
+                      Wrap(spacing: 8, runSpacing: 6, children: [
+                        FilledButton.icon(
+                            onPressed: () async {
+                              Navigator.pop(c);
+                              final r = await poiDialog(
+                                  title: 'تعديل المعلم',
+                                  name: '${x['name']}',
+                                  type: '${x['type']}',
+                                  ok: 'حفظ');
+                              if (r == null) return;
+                              await DB.putPoi(Map<String, dynamic>.from(x)
+                                ..['name'] = r['name']
+                                ..['type'] = r['type']);
+                              if (mounted) setState(() {});
+                            },
+                            icon: const Icon(Icons.edit),
+                            label: const Text('تعديل')),
+                        OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.pop(c);
+                              setState(() {
+                                resetTools();
+                                placing = Map<String, dynamic>.from(x);
+                              });
+                            },
+                            icon: const Icon(Icons.open_with),
+                            label: const Text('نقل')),
+                        OutlinedButton.icon(
+                            onPressed: () async {
+                              Navigator.pop(c);
+                              if (await confirm(context,
+                                  'حذف المعلم «${x['name']}»؟')) {
+                                await DB.delPoi(x['id']);
+                                if (!mounted) return;
+                                setState(() {});
+                                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                                    content: Text('تم حذف «${x['name']}»'),
+                                    action: SnackBarAction(
+                                        label: 'تراجع',
+                                        onPressed: () async {
+                                          await DB.restore('poi', x['id']);
+                                          if (mounted) setState(() {});
+                                        })));
+                              }
+                            },
+                            icon: const Icon(Icons.delete),
+                            label: const Text('حذف')),
+                      ]),
+                    ]),
+              ),
+            ));
+  }
+
+  /// علامة المعلم (دائرة بأيقونته + اسمه). k = معامل الحجم (1/التكبير في خريطة الصورة)
+  Widget poiMarker(Map<String, dynamic> x, Offset o, double k, bool label) {
+    final isHl = x['id'] == hlPoi;
+    final col = poiColors[x['type']] ?? Colors.blueGrey;
+    final d = (isHl ? 40 : 30) * k;
+    return Positioned(
+      left: o.dx - 70 * k,
+      top: o.dy - d / 2,
+      width: 140 * k,
+      child: GestureDetector(
+        onTap: busyTool ? null : () => poiSheet(x),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Container(
+            width: d,
+            height: d,
+            decoration: BoxDecoration(
+                color: col,
+                shape: BoxShape.circle,
+                border: Border.all(
+                    color: isHl ? Colors.yellow : Colors.white, width: (isHl ? 3 : 2) * k),
+                boxShadow: [BoxShadow(blurRadius: 4 * k, color: Colors.black45)]),
+            child: Icon(poiIcons[x['type']] ?? Icons.place,
+                color: Colors.white, size: d * .6),
+          ),
+          if (label || isHl)
+            Container(
+              margin: EdgeInsets.only(top: 2 * k),
+              padding: EdgeInsets.symmetric(horizontal: 5 * k, vertical: 1 * k),
+              decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(.65),
+                  borderRadius: BorderRadius.circular(8 * k)),
+              child: Text('${x['name']}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: Colors.white, fontSize: 11 * k)),
+            ),
+        ]),
+      ),
+    );
   }
 
   String mapNameOf(String id) => maps.firstWhere((m) => m['id'] == id,
@@ -946,13 +1326,17 @@ class _HomeState extends State<Home> {
               isSelected: draw,
               icon: const Icon(Icons.add_box_outlined),
               selectedIcon: const Icon(Icons.add_box),
-              onPressed: (m == null || editP != null)
+              onPressed: (m == null || editP != null || placing != null)
                   ? null
                   : () => setState(() {
                         draw = !draw;
                         a = b = null;
                         drawPts = [];
                       })),
+          IconButton(
+              tooltip: 'المعالم (جامع، ملعب، مستشفى...)',
+              icon: const Icon(Icons.place),
+              onPressed: m == null ? null : showPlaces),
           if (Sync.enabled) const SyncIcon(),
           IconButton(
               tooltip: 'بحث وفلترة',
@@ -1018,6 +1402,26 @@ class _HomeState extends State<Home> {
                                     drawPts.length < 3 ? null : () => finishPoly(m),
                                 child: const Text('إنهاء')),
                           ],
+                        ])),
+              if (placing != null)
+                Container(
+                    width: double.infinity,
+                    color: Colors.purple.shade100,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    child: Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text('اضغط على الخريطة لتحديد موقع «${placing!['name']}»'),
+                          if (me != null && m['kind'] == 'live')
+                            TextButton.icon(
+                                onPressed: () => placeLive(me!),
+                                icon: const Icon(Icons.my_location),
+                                label: const Text('موقعي الحالي')),
+                          TextButton(
+                              onPressed: () => setState(() => placing = null),
+                              child: const Text('إلغاء')),
                         ])),
               if (editP != null)
                 Container(
@@ -1118,6 +1522,10 @@ class _HomeState extends State<Home> {
                     return Stack(children: [
                       for (final p in ps)
                         if (p['id'] != editP?['id']) shapeWidget(p, w, h, sc),
+                      for (final x in DB.allPois)
+                        if (x['lat'] == null && x['mapId'] == m['id'] && x['id'] != placing?['id'])
+                          poiMarker(x, Offset((x['x'] as num) * w, (x['y'] as num) * h),
+                              1 / sc, sc >= .3),
                       if (draw && drawMode == 1 && drawPts.isNotEmpty)
                         Positioned.fill(
                             child: IgnorePointer(
@@ -1146,6 +1554,14 @@ class _HomeState extends State<Home> {
                       }),
                       onPanUpdate: (d) => setState(() => b = d.localPosition),
                       onPanEnd: (_) => finishDraw(m, w, h),
+                    ),
+                  ),
+                if (placing != null)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTapUp: (d) => placeImage(m['id'] as String,
+                          _c01(d.localPosition.dx / w), _c01(d.localPosition.dy / h)),
                     ),
                   ),
                 if (draw && drawMode == 1)
@@ -1205,7 +1621,7 @@ class _HomeState extends State<Home> {
     if (!ok && f.hideOthers && !isHl) return null;
     final col = isHl ? Colors.yellow : colOf(p);
     return GestureDetector(
-      onTap: (draw || editP != null) ? null : () => details(p),
+      onTap: busyTool ? null : () => details(p),
       child: Opacity(
         opacity: (ok || isHl) ? 1 : .12,
         child: Container(
@@ -1230,7 +1646,7 @@ class _HomeState extends State<Home> {
     if (!ok && f.hideOthers && !isHl) return null;
     return GestureDetector(
       behavior: HitTestBehavior.deferToChild,
-      onTap: (draw || editP != null) ? null : () => details(p),
+      onTap: busyTool ? null : () => details(p),
       child: Opacity(
         opacity: (ok || isHl) ? 1 : .12,
         child: CustomPaint(
@@ -1302,7 +1718,9 @@ class _HomeState extends State<Home> {
           maxZoom: 21,
           interactionOptions: _liveInteraction,
           onTap: (tp, ll) {
-            if (draw && drawMode == 1) {
+            if (placing != null) {
+              placeLive(ll);
+            } else if (draw && drawMode == 1) {
               setState(() => drawPts.add(Offset(ll.longitude, ll.latitude)));
             }
           },
@@ -1318,6 +1736,14 @@ class _HomeState extends State<Home> {
                 if (p['id'] != editP?['id']) liveShape(p, cam, p['mapId'] == m['id']),
               // أسماء المناطق الأخرى: اضغط للانتقال إليها
               for (final x in others) regionTag(x, cam),
+              for (final x in DB.allPois)
+                if (x['lat'] != null && x['id'] != placing?['id'])
+                  poiMarker(
+                      x,
+                      cam.latLngToScreenOffset(LatLng(
+                          (x['lat'] as num).toDouble(), (x['lng'] as num).toDouble())),
+                      1,
+                      cam.zoom >= 15),
               if (draw && drawMode == 1 && drawPts.isNotEmpty)
                 Positioned.fill(
                     child: IgnorePointer(
@@ -1949,6 +2375,7 @@ class _SettingsPageState extends State<SettingsPage> {
         for (final m in DB.allMaps)
           {...m, if (m['img'] != null) 'img': base64Encode(m['img'] as Uint8List)}
       ],
+      'pois': DB.allPois,
       'props': [
         for (final p in DB.allProps)
           {
@@ -1977,6 +2404,9 @@ class _SettingsPageState extends State<SettingsPage> {
         final x = asMap(m);
         if (x['img'] is String) x['img'] = base64Decode(x['img'] as String);
         await DB.putMap(x);
+      }
+      for (final x in (d['pois'] as List? ?? [])) {
+        await DB.putPoi(asMap(x));
       }
       for (final p in d['props']) {
         final x = asMap(p);

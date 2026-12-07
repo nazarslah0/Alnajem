@@ -13,12 +13,13 @@ int nowMs() => DateTime.now().millisecondsSinceEpoch;
 /// التخزين المحلي (Hive). كل تعديل يُحفظ محلياً أولاً ثم يُرسل للسحابة.
 /// الحذف يتم بعلامة (del) حتى ينتقل الحذف للأجهزة الأخرى.
 class DB {
-  static late Box maps, props, settings, dirty, meta, conflicts;
+  static late Box maps, props, pois, settings, dirty, meta, conflicts;
 
   static Future<void> init() async {
     await Hive.initFlutter();
     maps = await Hive.openBox('maps');
     props = await Hive.openBox('props');
+    pois = await Hive.openBox('pois');
     settings = await Hive.openBox('settings');
     dirty = await Hive.openBox('dirty');
     meta = await Hive.openBox('meta');
@@ -44,8 +45,9 @@ class DB {
     }
   }
 
-  static Box box(String kind) =>
-      kind == 'map' ? maps : (kind == 'prop' ? props : settings);
+  static Box box(String kind) => kind == 'map'
+      ? maps
+      : (kind == 'prop' ? props : (kind == 'poi' ? pois : settings));
 
   static List<Map<String, dynamic>> get allMaps =>
       maps.values.map(asMap).where((m) => m['del'] != true).toList();
@@ -61,6 +63,12 @@ class DB {
       .map(asMap)
       .where((m) => m['del'] == true && m['purged'] != true)
       .toList();
+
+  /// المعالم (جامع، ملعب، مستشفى...)
+  static List<Map<String, dynamic>> get allPois =>
+      pois.values.map(asMap).where((m) => m['del'] != true).toList();
+  static Future<void> putPoi(Map<String, dynamic> p) => _put('poi', p['id'], p);
+  static Future<void> delPoi(String id) => _tomb('poi', id);
 
   static Future<void> putMap(Map<String, dynamic> m) => _put('map', m['id'], m);
   static Future<void> putProp(Map<String, dynamic> p) => _put('prop', p['id'], p);
