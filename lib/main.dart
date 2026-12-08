@@ -382,7 +382,9 @@ class _HomeState extends State<Home> {
   List<Offset> drawPts = []; // نقاط المضلع أثناء الرسم (نموذج الإحداثيات)
   Map<String, dynamic>? editP; // الدار التي يُعدَّل شكلها
   List<Offset> editPts = [];
-  bool editRect = true;
+  int dragIdx = -2; // رأس يُسحب في وضع التعديل (-1 المركز، -2 لا شيء)
+  double lastScale = 1;
+  int lastCount = 1;
   String? hl; // الدار المميّزة بعد الانتقال إليها
   String? hlPoi; // المعلم المميّز بعد الانتقال إليه
   Map<String, dynamic>? placing; // معلم ينتظر تحديد موقعه بالضغط على الخريطة
@@ -987,7 +989,9 @@ class _HomeState extends State<Home> {
 
   void details(Map<String, dynamic> p) {
     final photos = (p['photos'] as List? ?? []).cast<Uint8List>();
-    final area = areaOf(p), ppm = perMeter(p);
+    final mt = metricOf(p);
+    final area = areaOf(p, mt), ppm = perMeter(p, mt);
+    final dims = dimsOf(shapePts(p), mt);
     Widget row(String l, String v) => Padding(
           padding: const EdgeInsets.symmetric(vertical: 3),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1014,6 +1018,7 @@ class _HomeState extends State<Home> {
                       row('السند', p['doc']),
                       row('الحالة', p['status']),
                       row('السعر', fmtPrice(p['price'])),
+                      if (dims != null) row('الأبعاد', dims),
                       if (area != null) row('المساحة', '${fmtNum(area)} م²'),
                       if (ppm != null) row('سعر المتر', fmtNum(ppm)),
                       row('اسم المالك', (p['owner'] ?? '') as String),
@@ -1095,6 +1100,8 @@ class _HomeState extends State<Home> {
   }
 
   // ---------------- تعديل شكل الدار
+  // تعديل حر: اسحب أي نقطة، اضغط على أي خط لكتابة طوله بالمتر،
+  // اضغط مطولاً على خط لإضافة نقطة وعلى نقطة لحذفها، والمقبض البرتقالي يحرّك الشكل كله.
   void startEdit(Map<String, dynamic> p) {
     setState(() {
       draw = false;
@@ -1103,13 +1110,13 @@ class _HomeState extends State<Home> {
       hl = null;
       editP = p;
       editPts = shapePts(p);
-      editRect = p['pts'] == null;
+      dragIdx = -2;
     });
   }
 
   Future<void> saveEdit() async {
     final p = Map<String, dynamic>.from(editP!);
-    setShape(p, editPts, editRect, isLiveProp(p));
+    setShape(p, editPts, isAxisRect(editPts), isLiveProp(p));
     await DB.putProp(p);
     if (mounted) {
       setState(() {
@@ -1124,97 +1131,252 @@ class _HomeState extends State<Home> {
         editPts = [];
       });
 
-  /// تحريك زاوية مستطيل: الزاوية المقابلة ثابتة والمجاورتان تتبعانها
-  void moveRectCorner(int i, Offset q) {
-    final n1 = (i + 1) % 4, n3 = (i + 3) % 4;
-    editPts[i] = q;
-    if (i.isEven) {
-      editPts[n1] = Offset(editPts[n1].dx, q.dy);
-      editPts[n3] = Offset(q.dx, editPts[n3].dy);
-    } else {
-      editPts[n3] = Offset(editPts[n3].dx, q.dy);
-      editPts[n1] = Offset(q.dx, editPts[n1].dy);
+  String _plain(double v) {
+    var s = v.toStringAsFixed(2);
+    if (s.contains('.')) {
+      s = s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+    }
+    return s;
+  }
+
+  /// يغيّر طول الخط i إلى [len] متراً دون تغيير اتجاهه.
+  /// الرباعي المتوازي الأضلاع (ومنه المستطيل) يحافظ على شكله وزواياه.
+  void applyEdgeLength(int i, double len, bool fixFirst, Metric mt) {
+    final n = editPts.length, j = (i + 1) % n;
+    final q = [for (final o in editPts) mt.toM(o)];
+    final fixedI = fixFirst ? i : j, movI = fixFirst ? j : i;
+    final v = q[movI] - q[fixedI];
+    final cur = v.distance;
+    if (cur < 1e-9) return;
+    final delta = v / cur * (len - cur);
+    var parallelogram = false;
+    if (n == 4) {
+      final perim = (q[1] - q[0]).distance +
+          (q[2] - q[1]).distance +
+          (q[3] - q[2]).distance +
+          (q[0] - q[3]).distance;
+      parallelogram = ((q[0] + q[2]) - (q[1] + q[3])).distance < 0.02 * perim;
+    }
+    final live = mt.live;
+    Offset fix(Offset o) => live ? o : Offset(_c01(o.dx), _c01(o.dy));
+    editPts[movI] = fix(mt.fromM(q[movI] + delta));
+    if (parallelogram) {
+      final partner = fixFirst ? (j + 1) % n : (i - 1 + n) % n;
+      editPts[partner] = fix(mt.fromM(q[partner] + delta));
     }
   }
 
-  /// مقابض التعديل: زاوية/نقطة لكل رأس، نقطة منتصف لإضافة رأس (مضلع)،
-  /// ومقبض أوسط لتحريك الدار كلها. الضغط المطوّل على رأس يحذفه.
-  List<Widget> editLayer({
+  /// نافذة كتابة طول الخط. في خرائط الصور بلا مقياس تعمل كمعايرة للمقياس.
+  Future<void> editEdge(int i) async {
+    final p = editP!;
+    final live = isLiveProp(p);
+    final n = editPts.length, j = (i + 1) % n;
+    final mt = metricOf(p);
+    final cur = mt?.dist(editPts[i], editPts[j]);
+    final c = TextEditingController(text: cur == null ? '' : _plain(cur));
+    var fixFirst = true, calibrate = false;
+    final ok = await showDialog<bool>(
+        context: context,
+        builder: (_) => StatefulBuilder(
+              builder: (d, set) => AlertDialog(
+                title: Text('طول الخط ${i + 1}'),
+                content: SingleChildScrollView(
+                  child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (mt == null)
+                          const Padding(
+                            padding: EdgeInsets.only(bottom: 8),
+                            child: Text(
+                                'هذه الخريطة بلا مقياس. اكتب الطول الحقيقي لهذا الخط بالمتر لمعايرة الخريطة، وبعدها تظهر كل الأطوال والمساحات بالمتر.'),
+                          ),
+                        TextField(
+                            controller: c,
+                            autofocus: true,
+                            keyboardType: const TextInputType.numberWithOptions(
+                                decimal: true),
+                            decoration: const InputDecoration(
+                                labelText: 'الطول الحقيقي بالمتر',
+                                suffixText: 'م')),
+                        if (mt != null) ...[
+                          const SizedBox(height: 12),
+                          const Text('الطرف الذي يبقى ثابتاً:'),
+                          const SizedBox(height: 4),
+                          SegmentedButton<bool>(
+                            showSelectedIcon: false,
+                            segments: const [
+                              ButtonSegment(value: true, label: Text('بداية الخط')),
+                              ButtonSegment(value: false, label: Text('نهاية الخط')),
+                            ],
+                            selected: {fixFirst},
+                            onSelectionChanged: (s) => set(() => fixFirst = s.first),
+                          ),
+                          if (!live)
+                            SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('اعتماد هذا الطول لمعايرة الخريطة'),
+                                subtitle: const Text('بدل تغيير شكل الدار'),
+                                value: calibrate,
+                                onChanged: (v) => set(() => calibrate = v)),
+                        ],
+                      ]),
+                ),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(d, false),
+                      child: const Text('إلغاء')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(d, true),
+                      child: const Text('حفظ')),
+                ],
+              ),
+            ));
+    if (ok != true) return;
+    final v = numOf(c.text);
+    if (v == null || v <= 0) return snack('اكتب رقماً صحيحاً أكبر من صفر');
+    if (mt == null || calibrate) {
+      final rec = DB.maps.get(p['mapId']);
+      if (rec == null) return;
+      final mr = asMap(rec);
+      final dx = (editPts[i].dx - editPts[j].dx) * (mr['w'] as num).toDouble();
+      final dy = (editPts[i].dy - editPts[j].dy) * (mr['h'] as num).toDouble();
+      final px = math.sqrt(dx * dx + dy * dy);
+      if (px < 1) return snack('الخط قصير جداً للمعايرة');
+      mr['mpp'] = v / px;
+      await DB.putMap(mr);
+      snack('تمت معايرة الخريطة، ستظهر الأطوال والمساحات بالمتر');
+      if (mounted) setState(() {});
+    } else {
+      setState(() => applyEdgeLength(i, v, fixFirst, mt));
+    }
+  }
+
+  /// تحريك/تكبير الخريطة الجوية يدوياً (أثناء التعديل تُعطَّل حركتها الذاتية)
+  void liveView(MapController mc, Offset focal, Offset delta, double ratio) {
+    final cam = mc.camera;
+    final half = Offset(cam.nonRotatedSize.width / 2, cam.nonRotatedSize.height / 2);
+    final z = cam.zoom;
+    final z2 = math.max(3.0, math.min(21.0, z + math.log(ratio) / math.ln2));
+    final c = mercPx(cam.center.latitude, cam.center.longitude, z);
+    final prev = focal - delta;
+    final wf = (c + (prev - half)) * math.pow(2, z2 - z).toDouble();
+    final c2 = wf - (focal - half);
+    final ll = mercLatLng(c2, z2);
+    mc.move(LatLng(ll.lat, ll.lng), z2);
+  }
+
+  void imageView(Offset focal, Offset delta, double ratio) {
+    var r = ratio;
+    final cs = tc.value.getMaxScaleOnAxis();
+    if (cs * r < .02 || cs * r > 12) r = 1;
+    final prev = focal - delta;
+    final m = Matrix4.identity()
+      ..translate(focal.dx, focal.dy)
+      ..scale(r)
+      ..translate(-prev.dx, -prev.dy);
+    tc.value = m * tc.value;
+  }
+
+  /// طبقة التعديل فوق الخريطة. تستقبل كل اللمسات بنفسها (لا تنافس الخريطة).
+  Widget editOverlay({
     required Offset Function(Offset) toScr,
-    required Offset Function(Offset, Offset) shift,
-    required double k,
-    required double border,
+    required Offset Function(Offset) fromScr,
+    required void Function(Offset focal, Offset delta, double ratio) moveView,
+    required Metric? metric,
   }) {
-    final pts = editPts;
-    final scr = [for (final o in pts) toScr(o)];
-    Widget handle(Offset c,
-        {required Color fill,
-        double dot = 22,
-        IconData? icon,
-        void Function(Offset d)? onDrag,
-        VoidCallback? onTap,
-        VoidCallback? onLong}) {
-      final t = 48 * k;
-      return Positioned(
-        left: c.dx - t / 2,
-        top: c.dy - t / 2,
-        width: t,
-        height: t,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onScaleUpdate:
-              onDrag == null ? null : (d) => setState(() => onDrag(d.focalPointDelta)),
-          onTap: onTap,
-          onLongPress: onLong,
-          child: Center(
-            child: Container(
-              width: dot * k,
-              height: dot * k,
-              decoration: BoxDecoration(
-                  color: fill,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Colors.white, width: 2 * k)),
-              child: icon == null
-                  ? null
-                  : Icon(icon, size: dot * k * .7, color: Colors.white),
-            ),
-          ),
-        ),
-      );
+    List<Offset> scrPts() => [for (final o in editPts) toScr(o)];
+    final lens = metric == null ? null : edgeLengths(editPts, metric);
+    // رأس (0..n) أو -1 المركز أو -2 لا شيء
+    int hit(Offset p) {
+      final s = scrPts();
+      var best = -2;
+      var bd = 34.0;
+      for (var i = 0; i < s.length; i++) {
+        final d = (s[i] - p).distance;
+        if (d < bd) {
+          bd = d;
+          best = i;
+        }
+      }
+      if (best >= 0) return best;
+      return (centroid(s) - p).distance < 36 ? -1 : -2;
     }
 
-    final n = pts.length;
-    return [
-      Positioned.fill(
-          child: IgnorePointer(
-              child: CustomPaint(painter: PolyPainter(scr, Colors.blue, border)))),
-      if (!editRect)
-        for (var i = 0; i < n; i++)
-          handle((scr[i] + scr[(i + 1) % n]) / 2,
-              fill: Colors.lightBlue.withOpacity(.7),
-              dot: 14,
-              onTap: () => setState(
-                  () => editPts.insert(i + 1, (pts[i] + pts[(i + 1) % n]) / 2))),
-      handle(toScr(centroid(pts)),
-          fill: Colors.deepOrange,
-          dot: 28,
-          icon: Icons.open_with,
-          onDrag: (d) => editPts = [for (final o in editPts) shift(o, d)]),
-      for (var i = 0; i < n; i++)
-        handle(scr[i],
-            fill: Colors.blue,
-            onDrag: (d) {
-              final q = shift(editPts[i], d);
-              if (editRect) {
-                moveRectCorner(i, q);
-              } else {
-                editPts[i] = q;
-              }
-            },
-            onLong: (!editRect && n > 3)
-                ? () => setState(() => editPts.removeAt(i))
-                : null),
-    ];
+    int edgeAt(Offset p) {
+      final s = scrPts();
+      for (final o in s) {
+        if ((o - p).distance < 30) return -1;
+      }
+      if ((centroid(s) - p).distance < 36) return -1;
+      var best = -1;
+      var bd = 28.0;
+      for (var i = 0; i < s.length; i++) {
+        final d = distToSeg(p, s[i], s[(i + 1) % s.length]);
+        if (d < bd) {
+          bd = d;
+          best = i;
+        }
+      }
+      return best;
+    }
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onScaleStart: (d) {
+        lastScale = 1;
+        lastCount = d.pointerCount;
+        setState(() => dragIdx = d.pointerCount == 1 ? hit(d.localFocalPoint) : -2);
+      },
+      onScaleUpdate: (d) {
+        final changed = d.pointerCount != lastCount;
+        if (changed) {
+          lastCount = d.pointerCount;
+          lastScale = d.scale;
+        }
+        final delta = changed ? Offset.zero : d.focalPointDelta;
+        if (d.pointerCount >= 2) {
+          final r = d.scale / lastScale;
+          lastScale = d.scale;
+          if (dragIdx != -2) {
+            setState(() => dragIdx = -2);
+          }
+          moveView(d.localFocalPoint, delta, r);
+        } else if (dragIdx >= 0 && dragIdx < editPts.length) {
+          setState(() => editPts[dragIdx] = fromScr(toScr(editPts[dragIdx]) + delta));
+        } else if (dragIdx == -1) {
+          setState(() => editPts = [for (final o in editPts) fromScr(toScr(o) + delta)]);
+        } else {
+          moveView(d.localFocalPoint, delta, 1);
+        }
+      },
+      onScaleEnd: (_) => setState(() => dragIdx = -2),
+      onTapUp: (d) {
+        final i = edgeAt(d.localPosition);
+        if (i >= 0) editEdge(i);
+      },
+      onLongPressStart: (d) {
+        final p = d.localPosition, s = scrPts();
+        final vi = hit(p);
+        if (vi >= 0) {
+          if (editPts.length > 3) {
+            HapticFeedback.mediumImpact();
+            setState(() => editPts.removeAt(vi));
+          } else {
+            snack('أقل عدد نقاط هو 3');
+          }
+          return;
+        }
+        final ei = edgeAt(p);
+        if (ei >= 0) {
+          HapticFeedback.mediumImpact();
+          final q = fromScr(projOnSeg(p, s[ei], s[(ei + 1) % s.length]));
+          setState(() => editPts.insert(ei + 1, q));
+        }
+      },
+      child: CustomPaint(
+          size: Size.infinite, painter: EditPainter(scrPts(), lens, dragIdx)),
+    );
   }
 
   // ---------------- GPS
@@ -1441,7 +1603,7 @@ class _HomeState extends State<Home> {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Text(
-                              'تعديل شكل دار ${editP!['number']}: اسحب النقاط${editRect ? '' : ' (اضغط الصغيرة للإضافة، مطولاً للحذف)'}'),
+                              'تعديل شكل دار ${editP!['number']}: اسحب النقاط • اضغط على أي خط لكتابة طوله • مطولاً على خط لإضافة نقطة أو على نقطة لحذفها'),
                           FilledButton(onPressed: saveEdit, child: const Text('حفظ')),
                           TextButton(onPressed: cancelEdit, child: const Text('إلغاء')),
                         ])),
@@ -1495,6 +1657,8 @@ class _HomeState extends State<Home> {
     if (m['kind'] == 'live') return liveViewer(m);
     final w = (m['w'] as num).toDouble(), h = (m['h'] as num).toDouble();
     final ps = props;
+    final mpp = numOf(m['mpp']);
+    final imgMetric = (mpp != null && mpp > 0) ? Metric.image(w * mpp, h * mpp) : null;
     return LayoutBuilder(builder: (c, box) {
       vp = Size(box.maxWidth, box.maxHeight);
       if (fitFor != m['id'] || fitW != vp.width) {
@@ -1514,8 +1678,8 @@ class _HomeState extends State<Home> {
             minScale: 0.02,
             maxScale: 12,
             boundaryMargin: const EdgeInsets.all(3000),
-            panEnabled: !rectDraw,
-            scaleEnabled: !rectDraw,
+            panEnabled: !rectDraw && editP == null,
+            scaleEnabled: !rectDraw && editP == null,
             child: SizedBox(
               width: w,
               height: h,
@@ -1528,7 +1692,7 @@ class _HomeState extends State<Home> {
                     final sc = tc.value.getMaxScaleOnAxis();
                     return Stack(children: [
                       for (final p in ps)
-                        if (p['id'] != editP?['id']) shapeWidget(p, w, h, sc),
+                        if (p['id'] != editP?['id']) shapeWidget(p, w, h, sc, imgMetric),
                       for (final x in DB.allPois)
                         if (x['lat'] == null && x['mapId'] == m['id'] && x['id'] != placing?['id'])
                           poiMarker(x, Offset((x['x'] as num) * w, (x['y'] as num) * h),
@@ -1540,14 +1704,6 @@ class _HomeState extends State<Home> {
                                     painter: DraftPainter([
                           for (final o in drawPts) Offset(o.dx * w, o.dy * h)
                         ], 1 / sc)))),
-                      if (editP != null && editP!['mapId'] == m['id'])
-                        ...editLayer(
-                            toScr: (o) => Offset(o.dx * w, o.dy * h),
-                            shift: (o, d) => Offset(
-                                _c01(o.dx + d.dx / (sc * w)),
-                                _c01(o.dy + d.dy / (sc * h))),
-                            k: 1 / sc,
-                            border: 2 / sc),
                     ]);
                   },
                 ),
@@ -1593,6 +1749,22 @@ class _HomeState extends State<Home> {
             ),
           ),
         ),
+        if (editP != null && editP!['mapId'] == m['id'])
+          Positioned.fill(
+            child: AnimatedBuilder(
+              animation: tc,
+              builder: (_, __) => editOverlay(
+                toScr: (o) =>
+                    MatrixUtils.transformPoint(tc.value, Offset(o.dx * w, o.dy * h)),
+                fromScr: (s) {
+                  final q = tc.toScene(s);
+                  return Offset(_c01(q.dx / w), _c01(q.dy / h));
+                },
+                moveView: imageView,
+                metric: metricOf(editP!),
+              ),
+            ),
+          ),
         Positioned(
           left: 8,
           bottom: 8,
@@ -1621,33 +1793,10 @@ class _HomeState extends State<Home> {
   Color colOf(Map<String, dynamic> p) =>
       (byType ? typeColor(p['type']) : statusColors[p['status']]) ?? Colors.grey;
 
-  /// صندوق الدار المستطيل (مشترك بين الخريطة الصورة والصورة الجوية)
-  Widget? propBody(Map<String, dynamic> p, double border) {
-    final ok = f.match(p);
-    final isHl = p['id'] == hl;
-    if (!ok && f.hideOthers && !isHl) return null;
-    final col = isHl ? Colors.yellow : colOf(p);
-    return GestureDetector(
-      onTap: busyTool ? null : () => details(p),
-      child: Opacity(
-        opacity: (ok || isHl) ? 1 : .12,
-        child: Container(
-          decoration: BoxDecoration(
-              color: col.withOpacity(.35),
-              border: Border.all(color: col, width: isHl ? border * 2.5 : border)),
-          alignment: Alignment.center,
-          child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text('${p['number']}',
-                  style: const TextStyle(fontWeight: FontWeight.bold))),
-        ),
-      ),
-    );
-  }
-
-  /// مضلع الدار على نقاط الشاشة (الضغط داخل المضلع فقط)
-  Widget? polyBody(Map<String, dynamic> p, List<Offset> scr, double border,
-      {double font = 14}) {
+  /// مضلع الدار على نقاط الشاشة (الضغط داخل المضلع فقط) مع أطوال الأضلاع بالمتر
+  Widget? polyBody(Map<String, dynamic> p, List<Offset> model, List<Offset> scr,
+      double border, Metric? mt,
+      {double k = 1}) {
     final ok = f.match(p);
     final isHl = p['id'] == hl;
     if (!ok && f.hideOthers && !isHl) return null;
@@ -1660,31 +1809,20 @@ class _HomeState extends State<Home> {
           size: Size.infinite,
           painter: PolyPainter(scr, isHl ? Colors.yellow : colOf(p),
               isHl ? border * 2.5 : border,
-              label: '${p['number']}', fontSize: font),
+              label: '${p['number']}',
+              k: k,
+              lens: mt == null ? null : edgeLengths(model, mt)),
         ),
       ),
     );
   }
 
-  Widget shapeWidget(Map<String, dynamic> p, double w, double h, double sc) {
-    if (p['pts'] != null) {
-      final scr = [for (final o in shapePts(p)) Offset(o.dx * w, o.dy * h)];
-      final body = polyBody(p, scr, 2 / sc, font: 14 / sc);
-      return body == null ? const SizedBox.shrink() : Positioned.fill(child: body);
-    }
-    return rect(p, w, h, sc);
-  }
-
-  Widget rect(Map<String, dynamic> p, double w, double h, double sc) {
-    final body = propBody(p, 2 / sc);
-    if (body == null) return const SizedBox.shrink();
-    return Positioned(
-      left: (p['x'] as num) * w,
-      top: (p['y'] as num) * h,
-      width: (p['w'] as num) * w,
-      height: (p['h'] as num) * h,
-      child: body,
-    );
+  Widget shapeWidget(
+      Map<String, dynamic> p, double w, double h, double sc, Metric? mt) {
+    final model = shapePts(p);
+    final scr = [for (final o in model) Offset(o.dx * w, o.dy * h)];
+    final body = polyBody(p, model, scr, 2 / sc, mt, k: 1 / sc);
+    return body == null ? const SizedBox.shrink() : Positioned.fill(child: body);
   }
 
   // ---------------- الصورة الجوية المباشرة
@@ -1723,7 +1861,9 @@ class _HomeState extends State<Home> {
           initialZoom: startZ,
           minZoom: 3,
           maxZoom: 21,
-          interactionOptions: _liveInteraction,
+          interactionOptions: editP != null
+              ? const InteractionOptions(flags: InteractiveFlag.none)
+              : _liveInteraction,
           onTap: (tp, ll) {
             if (placing != null) {
               placeLive(ll);
@@ -1758,19 +1898,28 @@ class _HomeState extends State<Home> {
                             painter: DraftPainter(
                                 [for (final o in drawPts) scr(o)], 1)))),
               if (me != null) ...meDot(cam),
-              if (editP != null && editP!['mapId'] == m['id'])
-                ...editLayer(
-                    toScr: scr,
-                    shift: (o, d) {
-                      final ll = cam.screenOffsetToLatLng(scr(o) + d);
-                      return Offset(ll.longitude, ll.latitude);
-                    },
-                    k: 1,
-                    border: 3),
             ]);
           }),
         ],
       ),
+      if (editP != null && editP!['mapId'] == m['id'])
+        Positioned.fill(
+          child: StreamBuilder(
+            stream: mc.mapEventStream,
+            builder: (_, __) {
+              final cam = mc.camera;
+              return editOverlay(
+                toScr: (o) => cam.latLngToScreenOffset(LatLng(o.dy, o.dx)),
+                fromScr: (s) {
+                  final ll = cam.screenOffsetToLatLng(s);
+                  return Offset(ll.longitude, ll.latitude);
+                },
+                moveView: (f, d, r) => liveView(mc, f, d, r),
+                metric: metricOf(editP!),
+              );
+            },
+          ),
+        ),
       if (draw && drawMode == 0)
         Positioned.fill(
           child: GestureDetector(
@@ -1866,24 +2015,13 @@ class _HomeState extends State<Home> {
 
   Widget liveShape(Map<String, dynamic> p, MapCamera cam, bool mine) {
     if (p['lat1'] == null) return const SizedBox.shrink();
-    if (p['pts'] != null) {
-      final scr = [
-        for (final o in shapePts(p)) cam.latLngToScreenOffset(LatLng(o.dy, o.dx))
-      ];
-      final body = polyBody(p, scr, 2);
-      if (body == null) return const SizedBox.shrink();
-      return Positioned.fill(
-          child: mine ? body : Opacity(opacity: .75, child: body));
-    }
-    final body = propBody(p, 2);
+    final model = shapePts(p);
+    final scr = [
+      for (final o in model) cam.latLngToScreenOffset(LatLng(o.dy, o.dx))
+    ];
+    final body = polyBody(p, model, scr, 2, Metric.live(centroid(model).dy));
     if (body == null) return const SizedBox.shrink();
-    final o1 = cam.latLngToScreenOffset(LatLng(
-        (p['lat1'] as num).toDouble(), (p['lng1'] as num).toDouble()));
-    final o2 = cam.latLngToScreenOffset(LatLng(
-        (p['lat2'] as num).toDouble(), (p['lng2'] as num).toDouble()));
-    return Positioned.fromRect(
-        rect: Rect.fromPoints(o1, o2),
-        child: mine ? body : Opacity(opacity: .75, child: body));
+    return Positioned.fill(child: mine ? body : Opacity(opacity: .75, child: body));
   }
 
   Map<String, dynamic> blankProp(String mapId) => <String, dynamic>{
@@ -1961,6 +2099,17 @@ Future<bool> confirm(BuildContext c, String msg) async =>
             )) ??
     false;
 
+/// مقياس الأمتار للدار: الصورة الجوية دائماً، وخريطة الصورة بعد معايرتها.
+Metric? metricOf(Map<String, dynamic> p) {
+  if (isLiveProp(p)) return Metric.live(centroid(shapePts(p)).dy);
+  final r = DB.maps.get(p['mapId']);
+  if (r == null) return null;
+  final m = asMap(r);
+  final mpp = numOf(m['mpp']);
+  if (mpp == null || mpp <= 0) return null;
+  return Metric.image((m['w'] as num).toDouble() * mpp, (m['h'] as num).toDouble() * mpp);
+}
+
 /// تأكيد يتطلب كتابة كلمة معينة (للحذف الخطير)
 Future<bool> confirmTyped(BuildContext c, String msg, String word) async {
   final t = TextEditingController();
@@ -2020,7 +2169,9 @@ Future<T> withBusy<T>(BuildContext c, String msg, Future<T> Function() job) asyn
 /// مشاركة الدار (صور + تفاصيل) عبر واتساب أو غيره، بدون اسم المالك ورقمه.
 Future<void> shareProp(
     BuildContext context, Map<String, dynamic> p, String region) async {
-  final area = areaOf(p), ppm = perMeter(p);
+  final mt = metricOf(p);
+  final area = areaOf(p, mt), ppm = perMeter(p, mt);
+  final dims = dimsOf(shapePts(p), mt);
   String? loc;
   if (isLiveProp(p)) {
     final c = centroid(shapePts(p));
@@ -2034,6 +2185,7 @@ Future<void> shareProp(
     'السند: ${p['doc']}',
     'الحالة: ${p['status']}',
     if (price.isNotEmpty) 'السعر: $price',
+    if (dims != null) 'الأبعاد: $dims',
     if (area != null) 'المساحة: ${fmtNum(area)} م²',
     if (ppm != null) 'سعر المتر: ${fmtNum(ppm)}',
     if (notes.isNotEmpty) 'المواصفات: $notes',
@@ -2146,9 +2298,9 @@ class _PropEditorState extends State<PropEditor> {
               keyboardType: TextInputType.number,
               decoration: InputDecoration(
                   labelText: 'المساحة (م²)',
-                  helperText: autoArea(p) == null
-                      ? 'اتركها فارغة إن لم تعرفها'
-                      : 'اتركها فارغة لتُحسب تلقائياً من الرسم (${fmtNum(autoArea(p)!)} م²)')),
+                  helperText: autoArea(p, metricOf(p)) == null
+                      ? 'اتركها فارغة إن لم تعرفها (تُحسب تلقائياً بعد معايرة الخريطة)'
+                      : 'اتركها فارغة لتُحسب تلقائياً من الرسم (${fmtNum(autoArea(p, metricOf(p))!)} م²)')),
           TextField(
               controller: owner,
               decoration: const InputDecoration(labelText: 'اسم المالك')),
@@ -2361,6 +2513,9 @@ class _SettingsPageState extends State<SettingsPage> {
         if (neu.length < old.length) {
           final im = await decodeImageFromList(neu);
           saved += old.length - neu.length;
+          final oldW = (m['w'] as num).toDouble();
+          final oldMpp = numOf(m['mpp']);
+          if (oldMpp != null && oldMpp > 0) m['mpp'] = oldMpp * oldW / im.width;
           m['img'] = neu;
           m['w'] = im.width;
           m['h'] = im.height;
