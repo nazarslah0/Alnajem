@@ -41,7 +41,7 @@ class CachedTileProvider extends TileProvider {
   ImageProvider getImage(TileCoordinates c, TileLayer options) => _TileImage(
       getTileUrl(c, options),
       '${options.urlTemplate}#${c.z}/${c.x}/${c.y}',
-      {'User-Agent': 'flutter_map (${options.userAgentPackageName})'});
+      Map<String, String>.from(headers));
 }
 
 class _TileImage extends ImageProvider<_TileImage> {
