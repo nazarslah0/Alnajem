@@ -448,13 +448,9 @@ class _HomeState extends State<Home> {
 
   /// في الخريطة الحية تظهر دور كل المناطق الحية معاً، لأن كل دار محفوظة بإحداثياتها.
   List<Map<String, dynamic>> get liveProps {
-    final liveIds = {
-      for (final x in maps)
-        if (x['kind'] == 'live') x['id']
-    };
-    return DB.allProps
-        .where((p) => liveIds.contains(p['mapId']) && p['lat1'] != null)
-        .toList();
+    // دور الصورة الجوية محفوظة بإحداثياتها، فتظهر على أي خريطة جوية
+    // حتى لو حُذفت منطقتها الأصلية
+    return DB.allProps.where((p) => p['lat1'] != null).toList();
   }
 
   void resetTools() {
@@ -643,8 +639,20 @@ class _HomeState extends State<Home> {
   }
 
   /// ينتقل إلى الدار (حتى لو كانت في منطقة أخرى) ويميّزها لثوانٍ
-  void goToProp(Map<String, dynamic> p) =>
-      goToTarget(p['mapId'] as String, p, propId: p['id']);
+  void goToProp(Map<String, dynamic> p) {
+    var target = p['mapId'] as String;
+    if (!maps.any((x) => x['id'] == target)) {
+      // خريطة الدار محذوفة
+      if (p['lat1'] == null) {
+        return snack('خريطة هذه الدار محذوفة. استرجعها من الإعدادات ← المحذوفات');
+      }
+      final live = maps.where((x) => x['kind'] == 'live').toList();
+      if (live.isEmpty) return snack('أضف خريطة جوية لعرض هذه الدار');
+      final cm = cur;
+      target = ((cm != null && cm['kind'] == 'live') ? cm : live.first)['id'] as String;
+    }
+    goToTarget(target, p, propId: p['id']);
+  }
 
   /// ينتقل إلى المعلم مباشرة. معالم الصورة الجوية تظهر في كل الخرائط الحية.
   void goToPoi(Map<String, dynamic> x) {
@@ -984,8 +992,12 @@ class _HomeState extends State<Home> {
     );
   }
 
-  String mapNameOf(String id) => maps.firstWhere((m) => m['id'] == id,
-      orElse: () => {'name': ''})['name'] as String;
+  String mapNameOf(String id) {
+    final r = DB.maps.get(id);
+    if (r == null) return '';
+    final m = asMap(r);
+    return m['del'] == true ? '${m['name']} (محذوفة)' : '${m['name']}';
+  }
 
   void details(Map<String, dynamic> p) {
     final photos = (p['photos'] as List? ?? []).cast<Uint8List>();
@@ -2651,18 +2663,10 @@ class _SettingsPageState extends State<SettingsPage> {
               IconButton(
                   icon: const Icon(Icons.delete),
                   onPressed: () async {
-                    final kids = props.where((p) => p['mapId'] == m['id']).toList();
-                    final ok = kids.isEmpty
-                        ? await confirm(context,
-                            'حذف المنطقة «${m['name']}»؟ (يمكن استرجاعها من المحذوفات)')
-                        : await confirmTyped(
-                            context,
-                            'سيتم حذف المنطقة «${m['name']}» مع ${kids.length} دار. يمكن استرجاعها لاحقاً من المحذوفات.',
-                            '${m['name']}');
-                    if (ok) {
-                      for (final p in kids) {
-                        await DB.delProp(p['id'], by: m['id']);
-                      }
+                    final n = props.where((p) => p['mapId'] == m['id']).length;
+                    // حذف الخريطة لا يحذف الدور: تبقى محفوظة بكامل معلوماتها
+                    if (await confirmCode(context,
+                        'حذف خريطة «${m['name']}»؟\nالدور والأراضي ($n) تبقى محفوظة بمعلوماتها كاملة، ويمكن استرجاع الخريطة من المحذوفات.')) {
                       await DB.delMap(m['id']);
                       setState(() {});
                     }

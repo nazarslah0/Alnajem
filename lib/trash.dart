@@ -1,6 +1,50 @@
 import 'package:flutter/material.dart';
 import 'db.dart';
 
+/// رمز حذف الخرائط. لا تُحذف خريطة (ولا تُحذف نهائياً) إلا بكتابته.
+/// ملاحظة: هو حماية من الحذف بالخطأ، وليس أمناً مشفراً.
+const deleteCode = 'nazar1997';
+
+Future<bool> confirmCode(BuildContext c, String msg) async {
+  final t = TextEditingController();
+  final ok = await showDialog<bool>(
+          context: c,
+          builder: (d) => AlertDialog(
+                content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(msg),
+                      const SizedBox(height: 12),
+                      TextField(
+                          controller: t,
+                          autofocus: true,
+                          obscureText: true,
+                          onSubmitted: (_) => Navigator.pop(d, true),
+                          decoration:
+                              const InputDecoration(labelText: 'رمز الحذف')),
+                    ]),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(d, false),
+                      child: const Text('إلغاء')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(d, true),
+                      child: const Text('حذف')),
+                ],
+              )) ??
+      false;
+  if (!ok) return false;
+  if (t.text.trim() != deleteCode) {
+    if (c.mounted) {
+      ScaffoldMessenger.of(c)
+          .showSnackBar(const SnackBar(content: Text('الرمز غير صحيح، لم يتم الحذف')));
+    }
+    return false;
+  }
+  return true;
+}
+
 String _fmtTime(dynamic ms) {
   if (ms is! num) return '';
   final d = DateTime.fromMillisecondsSinceEpoch(ms.toInt());
@@ -62,8 +106,9 @@ class _TrashPageState extends State<TrashPage> {
   }
 
   Future<void> _restoreProp(Map<String, dynamic> p) async {
-    if (!_mapAlive(p['mapId'])) {
-      return _snack('منطقة هذه الدار محذوفة، استرجع المنطقة أولاً');
+    // دور الصورة الجوية لا تحتاج منطقتها (تُعرض بإحداثياتها)
+    if (p['lat1'] == null && !_mapAlive(p['mapId'])) {
+      return _snack('خريطة هذه الدار محذوفة، استرجع الخريطة أولاً');
     }
     final err = await DB.restore('prop', p['id']);
     if (err != null) return _snack(err);
@@ -74,8 +119,8 @@ class _TrashPageState extends State<TrashPage> {
 
   Future<void> _purgeMap(Map<String, dynamic> m) async {
     final kids = DB.deletedProps.where((p) => p['delBy'] == m['id']).toList();
-    if (!await _ask(
-        'حذف المنطقة «${m['name']}» نهائياً${kids.isEmpty ? '' : ' مع ${kids.length} دار'}؟ لا يمكن التراجع.')) {
+    if (!await confirmCode(context,
+        'حذف الخريطة «${m['name']}» نهائياً${kids.isEmpty ? '' : ' مع ${kids.length} دار محذوفة معها'}؟ لا يمكن التراجع.')) {
       return;
     }
     for (final p in kids) {
@@ -140,7 +185,7 @@ class _TrashPageState extends State<TrashPage> {
     final e = asMap(DB.conflicts.get(key));
     final rec = asMap(e['rec']);
     final kind = e['kind'] as String;
-    if (kind == 'prop' && !_mapAlive(rec['mapId'])) {
+    if (kind == 'prop' && rec['lat1'] == null && !_mapAlive(rec['mapId'])) {
       return _snack('منطقة هذه الدار محذوفة، استرجع المنطقة أولاً');
     }
     if (kind == 'map') {
