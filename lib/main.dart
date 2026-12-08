@@ -387,6 +387,8 @@ class _HomeState extends State<Home> {
   int lastCount = 1;
   String? hl; // الدار المميّزة بعد الانتقال إليها
   String? hlPoi; // المعلم المميّز بعد الانتقال إليه
+  bool measuring = false; // أداة قياس المسافة بالدبابيس
+  List<Offset> mPts = [];
   Map<String, dynamic>? placing; // معلم ينتظر تحديد موقعه بالضغط على الخريطة
   Timer? hlT;
   Map<String, dynamic>? focusP;
@@ -461,9 +463,11 @@ class _HomeState extends State<Home> {
     editPts = [];
     focusP = null;
     placing = null;
+    measuring = false;
+    mPts = [];
   }
 
-  bool get busyTool => draw || editP != null || placing != null;
+  bool get busyTool => draw || editP != null || placing != null || measuring;
 
   void zoom(double k) {
     final p = tc.toScene(Offset(vp.width / 2, vp.height / 2));
@@ -1123,6 +1127,8 @@ class _HomeState extends State<Home> {
       editP = p;
       editPts = shapePts(p);
       dragIdx = -2;
+      measuring = false;
+      mPts = [];
     });
   }
 
@@ -1391,6 +1397,123 @@ class _HomeState extends State<Home> {
     );
   }
 
+  // ---------------- قياس المسافة بالدبابيس
+  Widget measureFab() => FloatingActionButton.small(
+        heroTag: 'ms',
+        tooltip: 'قياس مسافة (دبابيس)',
+        backgroundColor: measuring ? Colors.deepPurple : null,
+        foregroundColor: measuring ? Colors.white : null,
+        onPressed: () => setState(() {
+          final on = !measuring;
+          resetTools();
+          measuring = on;
+        }),
+        child: const Icon(Icons.straighten),
+      );
+
+  /// مسافات المقاطع بالمتر الحقيقي، أو null إن كانت خريطة الصورة غير معايرة
+  List<double>? measureSegs(Map<String, dynamic> m) {
+    final live = m['kind'] == 'live';
+    var mpp = 0.0, w = 0.0, h = 0.0;
+    if (!live) {
+      final v = numOf(m['mpp']);
+      if (v == null || v <= 0) return null;
+      mpp = v;
+      w = (m['w'] as num).toDouble();
+      h = (m['h'] as num).toDouble();
+    }
+    return [
+      for (var i = 0; i + 1 < mPts.length; i++)
+        live
+            ? haversine(mPts[i].dy, mPts[i].dx, mPts[i + 1].dy, mPts[i + 1].dx)
+            : Offset((mPts[i].dx - mPts[i + 1].dx) * w,
+                        (mPts[i].dy - mPts[i + 1].dy) * h)
+                    .distance *
+                mpp
+    ];
+  }
+
+  Widget measureBar(Map<String, dynamic> m) {
+    final segs = measureSegs(m);
+    final total = segs?.fold<double>(0, (a, b) => a + b);
+    return Container(
+      width: double.infinity,
+      color: Colors.deepPurple.shade100,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      child: Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (segs == null)
+              const Text('هذه الخريطة غير معايرة، لا تُعرف المسافة بالمتر')
+            else if (mPts.isEmpty)
+              const Text('قياس المسافة: اضغط على الخريطة لوضع الدبوس الأول')
+            else if (mPts.length < 2)
+              const Text('ضع الدبوس التالي')
+            else
+              Text('المسافة: ${fmtDist(total!)}',
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            if (segs == null && mPts.length >= 2)
+              TextButton(
+                  onPressed: () => calibrateMeasure(m),
+                  child: const Text('معايرة بهذا الطول')),
+            IconButton(
+                tooltip: 'تراجع عن آخر دبوس',
+                icon: const Icon(Icons.undo),
+                onPressed: mPts.isEmpty ? null : () => setState(() => mPts.removeLast())),
+            TextButton(
+                onPressed: mPts.isEmpty ? null : () => setState(() => mPts = []),
+                child: const Text('مسح')),
+            TextButton(
+                onPressed: () => setState(() {
+                      measuring = false;
+                      mPts = [];
+                    }),
+                child: const Text('إغلاق')),
+          ]),
+    );
+  }
+
+  /// معايرة خريطة صورة: المسافة الحقيقية بين أول دبوسين
+  Future<void> calibrateMeasure(Map<String, dynamic> m) async {
+    if (mPts.length < 2) return;
+    final c = TextEditingController();
+    final ok = await showDialog<bool>(
+        context: context,
+        builder: (d) => AlertDialog(
+              title: const Text('معايرة الخريطة'),
+              content: TextField(
+                  controller: c,
+                  autofocus: true,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                      labelText: 'المسافة الحقيقية بين الدبوسين 1 و 2',
+                      suffixText: 'م')),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(d, false),
+                    child: const Text('إلغاء')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(d, true),
+                    child: const Text('حفظ')),
+              ],
+            ));
+    if (ok != true) return;
+    final v = numOf(c.text);
+    if (v == null || v <= 0) return snack('اكتب رقماً صحيحاً أكبر من صفر');
+    final px = Offset((mPts[0].dx - mPts[1].dx) * (m['w'] as num).toDouble(),
+            (mPts[0].dy - mPts[1].dy) * (m['h'] as num).toDouble())
+        .distance;
+    if (px < 1) return snack('الدبوسان متقاربان جداً');
+    final rec = DB.maps.get(m['id']);
+    if (rec == null) return;
+    final mr = asMap(rec);
+    mr['mpp'] = v / px;
+    await DB.putMap(mr);
+    if (mounted) setState(() {});
+  }
+
   // ---------------- GPS
   Future<void> gpsPressed(MapController mc) async {
     if (posSub != null) {
@@ -1513,6 +1636,8 @@ class _HomeState extends State<Home> {
                         draw = !draw;
                         a = b = null;
                         drawPts = [];
+                        measuring = false;
+                        mPts = [];
                       })),
           IconButton(
               tooltip: 'المعالم (جامع، ملعب، مستشفى...)',
@@ -1584,6 +1709,7 @@ class _HomeState extends State<Home> {
                                 child: const Text('إنهاء')),
                           ],
                         ])),
+              if (measuring) measureBar(m),
               if (placing != null)
                 Container(
                     width: double.infinity,
@@ -1705,6 +1831,13 @@ class _HomeState extends State<Home> {
                     return Stack(children: [
                       for (final p in ps)
                         if (p['id'] != editP?['id']) shapeWidget(p, w, h, sc, imgMetric),
+                      if (mPts.isNotEmpty)
+                        Positioned.fill(
+                            child: IgnorePointer(
+                                child: CustomPaint(
+                                    painter: MeasurePainter([
+                          for (final o in mPts) Offset(o.dx * w, o.dy * h)
+                        ], measureSegs(m), 1 / sc)))),
                       for (final x in DB.allPois)
                         if (x['lat'] == null && x['mapId'] == m['id'] && x['id'] != placing?['id'])
                           poiMarker(x, Offset((x['x'] as num) * w, (x['y'] as num) * h),
@@ -1729,6 +1862,15 @@ class _HomeState extends State<Home> {
                       }),
                       onPanUpdate: (d) => setState(() => b = d.localPosition),
                       onPanEnd: (_) => finishDraw(m, w, h),
+                    ),
+                  ),
+                if (measuring)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTapUp: (d) => setState(() => mPts.add(Offset(
+                          _c01(d.localPosition.dx / w),
+                          _c01(d.localPosition.dy / h)))),
                     ),
                   ),
                 if (placing != null)
@@ -1781,6 +1923,8 @@ class _HomeState extends State<Home> {
           left: 8,
           bottom: 8,
           child: Column(children: [
+            measureFab(),
+            const SizedBox(height: 6),
             FloatingActionButton.small(
                 heroTag: 'zf',
                 tooltip: 'توسيط الخريطة',
@@ -1879,6 +2023,8 @@ class _HomeState extends State<Home> {
           onTap: (tp, ll) {
             if (placing != null) {
               placeLive(ll);
+            } else if (measuring) {
+              setState(() => mPts.add(Offset(ll.longitude, ll.latitude)));
             } else if (draw && drawMode == 1) {
               setState(() => drawPts.add(Offset(ll.longitude, ll.latitude)));
             }
@@ -1910,6 +2056,12 @@ class _HomeState extends State<Home> {
                             painter: DraftPainter(
                                 [for (final o in drawPts) scr(o)], 1)))),
               if (me != null) ...meDot(cam),
+              if (mPts.isNotEmpty)
+                Positioned.fill(
+                    child: IgnorePointer(
+                        child: CustomPaint(
+                            painter: MeasurePainter(
+                                [for (final o in mPts) scr(o)], measureSegs(m), 1)))),
             ]);
           }),
         ],
@@ -1961,6 +2113,8 @@ class _HomeState extends State<Home> {
               elevation: 3,
               shape: const CircleBorder(),
               child: layerMenu(layer, (v) => setState(() => layer = v))),
+          const SizedBox(height: 6),
+          measureFab(),
           const SizedBox(height: 6),
           GestureDetector(
             onLongPress: posSub == null ? null : stopGps,
@@ -2110,6 +2264,37 @@ Future<bool> confirm(BuildContext c, String msg) async =>
               ],
             )) ??
     false;
+
+/// موقعي الحالي مرة واحدة (يطلب الصلاحية عند الحاجة). null عند الفشل مع رسالة.
+Future<Position?> getGpsPosition(BuildContext context) async {
+  void msg(String t) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+    }
+  }
+
+  try {
+    if (!await Geolocator.isLocationServiceEnabled()) {
+      msg('فعّل خدمة الموقع (GPS) في الجهاز');
+      return null;
+    }
+    var perm = await Geolocator.checkPermission();
+    if (perm == LocationPermission.denied) {
+      perm = await Geolocator.requestPermission();
+    }
+    if (perm == LocationPermission.denied ||
+        perm == LocationPermission.deniedForever) {
+      msg('لم يتم السماح للتطبيق بالوصول إلى الموقع');
+      return null;
+    }
+    return await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.high, timeLimit: Duration(seconds: 20)));
+  } catch (_) {
+    msg('تعذر تحديد الموقع، تأكد من تشغيل GPS ثم أعد المحاولة');
+    return null;
+  }
+}
 
 /// مقياس الأمتار للدار: الصورة الجوية دائماً، وخريطة الصورة بعد معايرتها.
 Metric? metricOf(Map<String, dynamic> p) {
@@ -2749,6 +2934,13 @@ class _LivePickerState extends State<LivePicker> {
   final mc = MapController();
   int layer = savedLayer(1);
 
+  /// ينقل الخريطة إلى موقعي الحالي
+  Future<void> useGps() async {
+    final pos = await getGpsPosition(context);
+    if (pos == null || !mounted) return;
+    mc.move(LatLng(pos.latitude, pos.longitude), 18);
+  }
+
   Future<void> goCoords() async {
     final t = TextEditingController();
     final s = await showDialog<String>(
@@ -2763,12 +2955,17 @@ class _LivePickerState extends State<LivePicker> {
                       hintText: '31.9961, 44.3148',
                       helperText: 'الصق الإحداثيات من خرائط جوجل')),
               actions: [
+                TextButton.icon(
+                    onPressed: () => Navigator.pop(c, '__gps__'),
+                    icon: const Icon(Icons.my_location),
+                    label: const Text('موقعي (GPS)')),
                 FilledButton(
                     onPressed: () => Navigator.pop(c, t.text),
                     child: const Text('انتقال'))
               ],
             ));
     if (s == null) return;
+    if (s == '__gps__') return useGps();
     final m = RegExp(r'(-?\d+(?:\.\d+)?)\s*[,،\s]\s*(-?\d+(?:\.\d+)?)')
         .firstMatch(s);
     if (m == null) return;
@@ -2782,6 +2979,10 @@ class _LivePickerState extends State<LivePicker> {
         appBar: AppBar(
           title: const Text('حرّك الخريطة إلى المنطقة'),
           actions: [
+            IconButton(
+                tooltip: 'موقعي الحالي (GPS)',
+                icon: const Icon(Icons.my_location),
+                onPressed: useGps),
             IconButton(
                 tooltip: 'إحداثيات',
                 icon: const Icon(Icons.pin_drop),

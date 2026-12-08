@@ -197,7 +197,7 @@ Offset mercPx(double lat, double lng, double z) {
 
 /// يرسم أطوال الأضلاع بجانب كل خط (مائلة مع الخط). تُخفى الأضلاع القصيرة على الشاشة.
 void drawEdgeLabels(Canvas c, List<Offset> pts, List<double>? lens, double k,
-    {double minLen = 55, Color bg = const Color(0xCC000000)}) {
+    {double minLen = 60, Color bg = const Color(0xCC000000)}) {
   if (lens == null || pts.length < 3) return;
   final ctr = centroid(pts);
   for (var i = 0; i < pts.length; i++) {
@@ -211,14 +211,14 @@ void drawEdgeLabels(Canvas c, List<Offset> pts, List<double>? lens, double k,
     var nrm = Offset(-d.dy, d.dx) / len;
     final away = mid - ctr;
     if (away.dx * nrm.dx + away.dy * nrm.dy < 0) nrm = -nrm;
-    final pos = mid + nrm * (11 * k);
+    final pos = mid + nrm * (14 * k);
     final tp = TextPainter(
         text: TextSpan(
             text: fmtLen(lens[i]),
             style: TextStyle(
                 color: Colors.white,
-                fontSize: 11 * k,
-                fontWeight: FontWeight.w600)),
+                fontSize: 14 * k,
+                fontWeight: FontWeight.w700)),
         textDirection: TextDirection.ltr)
       ..layout();
     c.save();
@@ -228,9 +228,9 @@ void drawEdgeLabels(Canvas c, List<Offset> pts, List<double>? lens, double k,
         RRect.fromRectAndRadius(
             Rect.fromCenter(
                 center: Offset.zero,
-                width: tp.width + 8 * k,
-                height: tp.height + 3 * k),
-            Radius.circular(6 * k)),
+                width: tp.width + 10 * k,
+                height: tp.height + 4 * k),
+            Radius.circular(7 * k)),
         Paint()..color = bg);
     tp.paint(c, Offset(-tp.width / 2, -tp.height / 2));
     c.restore();
@@ -301,7 +301,7 @@ class EditPainter extends CustomPainter {
           ..style = PaintingStyle.stroke
           ..strokeJoin = StrokeJoin.round
           ..strokeWidth = 3);
-    drawEdgeLabels(c, pts, lens, 1, minLen: 34, bg: const Color(0xE60D47A1));
+    drawEdgeLabels(c, pts, lens, 1, minLen: 38, bg: const Color(0xE60D47A1));
     for (var i = 0; i < pts.length; i++) {
       final on = active == i;
       c.drawCircle(pts[i], on ? 15 : 11, Paint()..color = Colors.white);
@@ -367,4 +367,99 @@ class DraftPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant DraftPainter old) => true;
+}
+
+/// المسافة بين نقطتين على سطح الأرض بالمتر (هافرساين)
+double haversine(double lat1, double lng1, double lat2, double lng2) {
+  const r = 6371008.8;
+  final dLat = (lat2 - lat1) * math.pi / 180, dLng = (lng2 - lng1) * math.pi / 180;
+  final s = math.sin(dLat / 2) * math.sin(dLat / 2) +
+      math.cos(lat1 * math.pi / 180) *
+          math.cos(lat2 * math.pi / 180) *
+          math.sin(dLng / 2) *
+          math.sin(dLng / 2);
+  return 2 * r * math.asin(math.min(1.0, math.sqrt(s)));
+}
+
+/// مسافة: متر أو كيلومتر
+String fmtDist(double m) =>
+    m >= 1000 ? '${(m / 1000).toStringAsFixed(2)} كم' : fmtLen(m);
+
+/// دبابيس قياس المسافة: خط يصل الدبابيس + مسافة كل مقطع + المجموع عند آخر دبوس.
+/// [segs] = null إن كانت الخريطة غير معايرة (لا مسافة بالمتر).
+class MeasurePainter extends CustomPainter {
+  final List<Offset> pts;
+  final List<double>? segs;
+  final double k;
+  MeasurePainter(this.pts, this.segs, this.k);
+
+  static const _col = Color(0xFF6A1B9A);
+
+  void _pill(Canvas c, Offset center, String text, {double fs = 14, Color bg = _col}) {
+    final tp = TextPainter(
+        text: TextSpan(
+            text: text,
+            style: TextStyle(
+                color: Colors.white, fontSize: fs * k, fontWeight: FontWeight.w700)),
+        textDirection: TextDirection.rtl)
+      ..layout();
+    c.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromCenter(
+                center: center, width: tp.width + 12 * k, height: tp.height + 5 * k),
+            Radius.circular(8 * k)),
+        Paint()..color = bg);
+    tp.paint(c, center - Offset(tp.width / 2, tp.height / 2));
+  }
+
+  @override
+  void paint(Canvas c, Size s) {
+    if (pts.isEmpty) return;
+    if (pts.length >= 2) {
+      final line = Paint()
+        ..color = _col
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.5 * k
+        ..strokeJoin = StrokeJoin.round
+        ..strokeCap = StrokeCap.round;
+      c.drawPath(Path()..addPolygon(pts, false), line);
+      final sg = segs;
+      if (sg != null) {
+        for (var i = 0; i + 1 < pts.length && i < sg.length; i++) {
+          if ((pts[i + 1] - pts[i]).distance < 50 * k) continue;
+          _pill(c, (pts[i] + pts[i + 1]) / 2 + Offset(0, -16 * k), fmtDist(sg[i]),
+              fs: 13, bg: const Color(0xE6000000));
+        }
+      }
+    }
+    for (var i = 0; i < pts.length; i++) {
+      final tip = pts[i], ctr = tip + Offset(0, -22 * k);
+      final fill = Paint()..color = _col;
+      c.drawPath(
+          Path()
+            ..moveTo(tip.dx, tip.dy)
+            ..lineTo(ctr.dx - 8 * k, ctr.dy + 6 * k)
+            ..lineTo(ctr.dx + 8 * k, ctr.dy + 6 * k)
+            ..close(),
+          fill);
+      c.drawCircle(ctr, 12 * k, Paint()..color = Colors.white);
+      c.drawCircle(ctr, 10 * k, fill);
+      final tp = TextPainter(
+          text: TextSpan(
+              text: '${i + 1}',
+              style: TextStyle(
+                  color: Colors.white, fontSize: 12 * k, fontWeight: FontWeight.bold)),
+          textDirection: TextDirection.ltr)
+        ..layout();
+      tp.paint(c, ctr - Offset(tp.width / 2, tp.height / 2));
+    }
+    final sg = segs;
+    if (sg != null && sg.length >= 2) {
+      final total = sg.fold<double>(0, (a, b) => a + b);
+      _pill(c, pts.last + Offset(0, -52 * k), 'المجموع: ${fmtDist(total)}', fs: 15);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant MeasurePainter old) => true;
 }
