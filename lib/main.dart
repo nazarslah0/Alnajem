@@ -33,6 +33,9 @@ String docText(Map<String, dynamic> p) {
   final o = '${p['docOther'] ?? ''}'.trim();
   return (d == 'أخرى' && o.isNotEmpty) ? 'أخرى: $o' : d;
 }
+/// هل الدار مستعجلة (يقبل true أو النص 'true' القادم من المزامنة)
+bool isUrgent(Map<String, dynamic> p) =>
+    p['urgent'] == true || '${p['urgent']}'.toLowerCase() == 'true';
 const statuses = ['معروض', 'محجوز', 'مباع'];
 const statusColors = {
   'معروض': Colors.green,
@@ -329,7 +332,7 @@ class Filt {
         !('${p['number']} ${p['owner'] ?? ''} ${p['phone']} ${p['notes']}').contains(q)) {
       return false;
     }
-    if (urgent && p['urgent'] != true) return false;
+    if (urgent && !isUrgent(p)) return false;
     if (type != null && p['type'] != type) return false;
     if (doc != null && docOf(p) != doc) return false;
     if (status != null && p['status'] != status) return false;
@@ -508,7 +511,7 @@ class _HomeState extends State<Home> {
                     TextField(
                         controller: q,
                         decoration: const InputDecoration(
-                            labelText: 'رقم الدار / اسم المالك / هاتف / مواصفات')),
+                            labelText: 'رقم القطعة / اسم المالك / هاتف / مواصفات')),
                     Row(children: [
                       Expanded(
                           child: TextField(
@@ -641,7 +644,7 @@ class _HomeState extends State<Home> {
                                       ? typeColor(p['type'])
                                       : statusColors[p['status']]),
                               title: Text(
-                                  'دار ${p['number']} • ${p['type']}${p['urgent'] == true ? ' 🔥 مستعجل' : ''}'),
+                                  'قطعة ${p['number']} • ${p['type']}${isUrgent(p) ? ' 🔥 مستعجل' : ''}'),
                               subtitle: Text(
                                   '${mapNameOf(p['mapId'])} • ${p['status']}${fmtPrice(p['price']).isEmpty ? '' : ' • ${fmtPrice(p['price'])}'}'),
                               trailing: const Icon(Icons.chevron_left),
@@ -1022,7 +1025,6 @@ class _HomeState extends State<Home> {
     final photos = (p['photos'] as List? ?? []).cast<Uint8List>();
     final mt = metricOf(p);
     final area = areaOf(p, mt), ppm = perMeter(p, mt);
-    final dims = dimsOf(shapePts(p), mt);
     Widget row(String l, String v) => Padding(
           padding: const EdgeInsets.symmetric(vertical: 3),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1041,16 +1043,15 @@ class _HomeState extends State<Home> {
                 child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('دار رقم ${p['number']}',
+                      Text('رقم القطعة ${p['number']}',
                           style: Theme.of(context).textTheme.titleLarge),
                       const Divider(),
                       row('المنطقة', mapNameOf(p['mapId'])),
                       row('النوع', p['type']),
                       row('السند', docText(p)),
                       row('الحالة', p['status']),
-                      if (p['urgent'] == true) row('مستعجل', 'نعم'),
+                      if (isUrgent(p)) row('مستعجل', 'نعم'),
                       row('السعر', fmtPrice(p['price'])),
-                      if (dims != null) row('الأبعاد', dims),
                       if (area != null) row('المساحة', '${fmtNum(area)} م²'),
                       if (ppm != null) row('سعر المتر', fmtNum(ppm)),
                       row('اسم المالك', (p['owner'] ?? '') as String),
@@ -1482,7 +1483,13 @@ class _HomeState extends State<Home> {
                                 TextStyle(color: f.urgent ? Colors.white : null),
                             showCheckmark: false,
                             selected: f.urgent,
-                            onSelected: (v) => setState(() => f.urgent = v)),
+                            onSelected: (v) {
+                              setState(() => f.urgent = v);
+                              if (v) {
+                                WidgetsBinding.instance.addPostFrameCallback(
+                                    (_) => mounted ? showResults() : null);
+                              }
+                            }),
                       ),
                     ),
                     const SizedBox(width: 6),
@@ -2020,11 +2027,11 @@ Future<void> shareProp(
   final price = fmtPrice('${p['price'] ?? ''}');
   final notes = '${p['notes'] ?? ''}'.trim();
   final text = [
-    'دار رقم ${p['number']}${region.isEmpty ? '' : ' - $region'}',
+    'رقم القطعة ${p['number']}${region.isEmpty ? '' : ' - $region'}',
     'النوع: ${p['type']}',
     'السند: ${docText(p)}',
     'الحالة: ${p['status']}',
-    if (p['urgent'] == true) 'مستعجل',
+    if (isUrgent(p)) 'مستعجل',
     if (price.isNotEmpty) 'السعر: $price',
     if (dims != null) 'الأبعاد: $dims',
     if (area != null) 'المساحة: ${fmtNum(area)} م²',
@@ -2126,7 +2133,9 @@ class _PropEditorState extends State<PropEditor> {
               style: Theme.of(context).textTheme.titleLarge),
           TextField(
               controller: num,
-              decoration: const InputDecoration(labelText: 'رقم الدار')),
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: const InputDecoration(labelText: 'رقم القطعة')),
           chips('النوع', types, p['type'], (v) => setState(() => p['type'] = v)),
           chips('السند', docs, docOf(p), (v) => setState(() => p['doc'] = v)),
           if (docOf(p) == 'أخرى')
@@ -2141,7 +2150,7 @@ class _PropEditorState extends State<PropEditor> {
               secondary:
                   const Icon(Icons.local_fire_department, color: Colors.red),
               title: const Text('مستعجل'),
-              value: p['urgent'] == true,
+              value: isUrgent(p),
               onChanged: (v) => setState(() => p['urgent'] = v)),
           TextField(
               controller: price,
