@@ -25,6 +25,10 @@ jobs:
           flutter create . --platforms=web --project-name real_estate_map
           git checkout -- lib pubspec.yaml || true
       - run: flutter pub get
+      - name: Set web name and icons
+        run: |
+          sed -i 's/real_estate_map/مكتب النجم للعقار/g' web/index.html web/manifest.json
+          dart run flutter_launcher_icons -f icons_web.yaml
       - name: Build web
         run: flutter build web --release --base-href "/${{ github.event.repository.name }}/"
       # نسخة قابلة للتنزيل من الويب (اختيارية)
@@ -74,7 +78,7 @@ jobs:
           for P in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION; do
             grep -q "android.permission.$P" $M || sed -i "0,/<application/s//<uses-permission android:name=\"android.permission.$P\"\/>\n    <application/" $M
           done
-          sed -i 's/android:label="[^"]*"/android:label="خريطة المكتب"/' $M
+          sed -i 's/android:label="[^"]*"/android:label="مكتب النجم للعقار"/' $M
       # إضافات أندرويد القديمة (file_picker...) مبنية على android-34 وتحتاج 36 أو أحدث
       - name: Force compileSdk 36 for all plugins
         run: |
@@ -100,6 +104,8 @@ jobs:
           fi
           tail -12 android/build.gradle* | cat
       - run: flutter pub get
+      - name: Generate Android launcher icons
+        run: dart run flutter_launcher_icons -f icons_android.yaml
       # تنزيل NDK أحيانًا يتلف على سيرفر GitHub؛ نثبّته مسبقًا مع إعادة المحاولة
       - name: Pre-install NDK with retry
         run: |
@@ -136,6 +142,11 @@ jobs:
           flutter create . --platforms=windows --project-name real_estate_map
           git checkout -- lib pubspec.yaml
       - run: flutter pub get
+      - name: Set Windows title and icon
+        shell: bash
+        run: |
+          sed -i 's/L"real_estate_map"/L"مكتب النجم للعقار"/' windows/runner/main.cpp
+          dart run flutter_launcher_icons -f icons_windows.yaml
       - run: flutter build windows --release
       - name: Zip
         run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath RealEstateMap-windows.zip
