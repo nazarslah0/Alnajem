@@ -532,17 +532,15 @@ class _HomeState extends State<Home> {
                         title: const Text('إخفاء الدور غير المطابقة'),
                         value: f.hideOthers,
                         onChanged: (v) => set(() => f.hideOthers = v)),
-                    SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('المستعجلة فقط'),
-                        value: f.urgent,
-                        onChanged: (v) => set(() => f.urgent = v)),
                     chips('النوع', types, f.type, (v) => set(() => f.type = v),
                         all: true),
                     chips('السند', docs, f.doc, (v) => set(() => f.doc = v),
                         all: true),
                     chips('الحالة', statuses, f.status,
                         (v) => set(() => f.status = v),
+                        all: true),
+                    chips('الأولوية', const ['مستعجل'], f.urgent ? 'مستعجل' : null,
+                        (v) => set(() => f.urgent = v != null),
                         all: true),
                   ]),
                 ),
@@ -1472,24 +1470,11 @@ class _HomeState extends State<Home> {
                     Padding(
                       padding: const EdgeInsets.only(left: 6),
                       child: Center(
-                        child: FilterChip(
+                        child: ChoiceChip(
                             visualDensity: VisualDensity.compact,
-                            avatar: Icon(Icons.local_fire_department,
-                                size: 18,
-                                color: f.urgent ? Colors.white : Colors.red),
                             label: const Text('مستعجل'),
-                            selectedColor: Colors.red,
-                            labelStyle:
-                                TextStyle(color: f.urgent ? Colors.white : null),
-                            showCheckmark: false,
                             selected: f.urgent,
-                            onSelected: (v) {
-                              setState(() => f.urgent = v);
-                              if (v) {
-                                WidgetsBinding.instance.addPostFrameCallback(
-                                    (_) => mounted ? showResults() : null);
-                              }
-                            }),
+                            onSelected: (v) => setState(() => f.urgent = v)),
                       ),
                     ),
                     const SizedBox(width: 6),
@@ -1640,7 +1625,7 @@ class _HomeState extends State<Home> {
       {double k = 1}) {
     final ok = f.match(p);
     final isHl = p['id'] == hl;
-    if (!ok && (f.hideOthers || f.urgent) && !isHl) return null;
+    if (!ok && f.hideOthers && !isHl) return null;
     return GestureDetector(
       behavior: HitTestBehavior.deferToChild,
       onTap: busyTool ? null : () => details(p),
