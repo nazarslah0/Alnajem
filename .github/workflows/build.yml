@@ -75,6 +75,30 @@ jobs:
             grep -q "android.permission.$P" $M || sed -i "0,/<application/s//<uses-permission android:name=\"android.permission.$P\"\/>\n    <application/" $M
           done
           sed -i 's/android:label="[^"]*"/android:label="خريطة المكتب"/' $M
+      # إضافات أندرويد القديمة (file_picker...) مبنية على android-34 وتحتاج 36 أو أحدث
+      - name: Force compileSdk 36 for all plugins
+        run: |
+          if [ -f android/build.gradle.kts ]; then
+          cat >> android/build.gradle.kts <<'KTS'
+
+          subprojects {
+              val fixSdk = {
+                  extensions.findByName("android")?.withGroovyBuilder { "compileSdkVersion"(36) }
+                  Unit
+              }
+              if (state.executed) fixSdk() else afterEvaluate { fixSdk() }
+          }
+          KTS
+          else
+          cat >> android/build.gradle <<'GRADLE'
+
+          subprojects {
+              def fixSdk = { p -> if (p.hasProperty('android')) { p.android.compileSdkVersion 36 } }
+              if (project.state.executed) { fixSdk(project) } else { afterEvaluate { fixSdk(it) } }
+          }
+          GRADLE
+          fi
+          tail -12 android/build.gradle* | cat
       - run: flutter pub get
       - run: flutter build apk --release
       - run: cp build/app/outputs/flutter-apk/app-release.apk RealEstateMap.apk
