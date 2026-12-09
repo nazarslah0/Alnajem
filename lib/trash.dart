@@ -131,7 +131,7 @@ class _TrashPageState extends State<TrashPage> {
   }
 
   Future<void> _purgeProp(Map<String, dynamic> p) async {
-    if (!await _ask('حذف الدار رقم ${p['number']} نهائياً؟ لا يمكن التراجع.')) {
+    if (!await _ask('حذف القطعة رقم ${p['number']} نهائياً؟ لا يمكن التراجع.')) {
       return;
     }
     await DB.purge('prop', p['id']);
@@ -164,7 +164,7 @@ class _TrashPageState extends State<TrashPage> {
       for (final p in ps)
         ListTile(
           leading: const Icon(Icons.home_work_outlined),
-          title: Text('دار رقم ${p['number']} - ${p['type']}'),
+          title: Text('قطعة رقم ${p['number']} - ${p['type']}'),
           subtitle: Text(
               '${_mapName(p['mapId'])} • حُذفت ${_fmtTime(p['delAt'] ?? p['u'])}${p['delBy'] != null ? ' (مع منطقتها)' : ''}'),
           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -215,7 +215,7 @@ class _TrashPageState extends State<TrashPage> {
             leading: Icon(isMap ? Icons.map : Icons.home_work_outlined),
             title: Text(isMap
                 ? 'منطقة: ${rec['name']}'
-                : 'دار رقم ${rec['number']} - ${_mapName(rec['mapId'])}'),
+                : 'قطعة رقم ${rec['number']} - ${_mapName(rec['mapId'])}'),
             subtitle: Text('تعديلك بتاريخ ${_fmtTime(rec['u'])} استُبدل بنسخة أحدث'),
             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
               TextButton(
