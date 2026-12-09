@@ -100,6 +100,18 @@ jobs:
           fi
           tail -12 android/build.gradle* | cat
       - run: flutter pub get
+      # تنزيل NDK أحيانًا يتلف على سيرفر GitHub؛ نثبّته مسبقًا مع إعادة المحاولة
+      - name: Pre-install NDK with retry
+        run: |
+          NDK=28.2.13676358
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          for i in 1 2 3 4; do
+            rm -rf "$ANDROID_HOME/ndk/$NDK"
+            if yes | "$SDKM" --install "ndk;$NDK" && [ -f "$ANDROID_HOME/ndk/$NDK/source.properties" ]; then
+              echo "NDK installed"; break
+            fi
+            echo "Attempt $i failed, retrying..."; sleep 10
+          done
       - run: flutter build apk --release
       - run: cp build/app/outputs/flutter-apk/app-release.apk RealEstateMap.apk
       - uses: actions/upload-artifact@v4
