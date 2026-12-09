@@ -302,7 +302,9 @@ class Filt {
   String? type, doc, status;
   double? maxPrice, minPrice;
   bool hideOthers = false;
+  bool urgent = false; // المستعجلة فقط
   bool get active =>
+      urgent ||
       q.isNotEmpty ||
       type != null ||
       doc != null ||
@@ -314,6 +316,7 @@ class Filt {
         !('${p['number']} ${p['owner'] ?? ''} ${p['phone']} ${p['notes']}').contains(q)) {
       return false;
     }
+    if (urgent && p['urgent'] != true) return false;
     if (type != null && p['type'] != type) return false;
     if (doc != null && p['doc'] != doc) return false;
     if (status != null && p['status'] != status) return false;
@@ -513,6 +516,11 @@ class _HomeState extends State<Home> {
                         title: const Text('إخفاء الدور غير المطابقة'),
                         value: f.hideOthers,
                         onChanged: (v) => set(() => f.hideOthers = v)),
+                    SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('المستعجلة فقط'),
+                        value: f.urgent,
+                        onChanged: (v) => set(() => f.urgent = v)),
                     chips('النوع', types, f.type, (v) => set(() => f.type = v),
                         all: true),
                     chips('السند', docs, f.doc, (v) => set(() => f.doc = v),
@@ -532,6 +540,7 @@ class _HomeState extends State<Home> {
                           ..status = null
                           ..maxPrice = null
                           ..minPrice = null
+                          ..urgent = false
                           ..hideOthers = false;
                         Navigator.pop(c);
                       },
@@ -618,7 +627,8 @@ class _HomeState extends State<Home> {
                                   color: byType
                                       ? typeColor(p['type'])
                                       : statusColors[p['status']]),
-                              title: Text('دار ${p['number']} • ${p['type']}'),
+                              title: Text(
+                                  'دار ${p['number']} • ${p['type']}${p['urgent'] == true ? ' 🔥 مستعجل' : ''}'),
                               subtitle: Text(
                                   '${mapNameOf(p['mapId'])} • ${p['status']}${fmtPrice(p['price']).isEmpty ? '' : ' • ${fmtPrice(p['price'])}'}'),
                               trailing: const Icon(Icons.chevron_left),
@@ -1025,6 +1035,7 @@ class _HomeState extends State<Home> {
                       row('النوع', p['type']),
                       row('السند', p['doc']),
                       row('الحالة', p['status']),
+                      if (p['urgent'] == true) row('مستعجل', 'نعم'),
                       row('السعر', fmtPrice(p['price'])),
                       if (dims != null) row('الأبعاد', dims),
                       if (area != null) row('المساحة', '${fmtNum(area)} م²'),
@@ -1444,6 +1455,23 @@ class _HomeState extends State<Home> {
                               onSelected: (_) => setState(() => f.type = t)),
                         ),
                       ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: Center(
+                        child: FilterChip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: Icon(Icons.local_fire_department,
+                                size: 18,
+                                color: f.urgent ? Colors.white : Colors.red),
+                            label: const Text('مستعجل'),
+                            selectedColor: Colors.red,
+                            labelStyle:
+                                TextStyle(color: f.urgent ? Colors.white : null),
+                            showCheckmark: false,
+                            selected: f.urgent,
+                            onSelected: (v) => setState(() => f.urgent = v)),
+                      ),
+                    ),
                     const SizedBox(width: 6),
                     Center(
                       child: FilterChip(
@@ -1592,7 +1620,7 @@ class _HomeState extends State<Home> {
       {double k = 1}) {
     final ok = f.match(p);
     final isHl = p['id'] == hl;
-    if (!ok && f.hideOthers && !isHl) return null;
+    if (!ok && (f.hideOthers || f.urgent) && !isHl) return null;
     return GestureDetector(
       behavior: HitTestBehavior.deferToChild,
       onTap: busyTool ? null : () => details(p),
@@ -1809,6 +1837,7 @@ class _HomeState extends State<Home> {
         'type': types[0],
         'doc': docs[0],
         'status': statuses[0],
+        'urgent': false,
         'price': '',
         'area': '',
         'owner': '',
@@ -1981,6 +2010,7 @@ Future<void> shareProp(
     'النوع: ${p['type']}',
     'السند: ${p['doc']}',
     'الحالة: ${p['status']}',
+    if (p['urgent'] == true) 'مستعجل',
     if (price.isNotEmpty) 'السعر: $price',
     if (dims != null) 'الأبعاد: $dims',
     if (area != null) 'المساحة: ${fmtNum(area)} م²',
@@ -2086,6 +2116,13 @@ class _PropEditorState extends State<PropEditor> {
           chips('السند', docs, p['doc'], (v) => setState(() => p['doc'] = v)),
           chips('الحالة', statuses, p['status'],
               (v) => setState(() => p['status'] = v)),
+          SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              secondary:
+                  const Icon(Icons.local_fire_department, color: Colors.red),
+              title: const Text('مستعجل'),
+              value: p['urgent'] == true,
+              onChanged: (v) => setState(() => p['urgent'] = v)),
           TextField(
               controller: price,
               keyboardType: TextInputType.number,
