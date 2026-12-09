@@ -163,8 +163,9 @@ Widget layerMenu(int cur, ValueChanged<int> on) => PopupMenuButton<int>(
       ],
     );
 
+// الدوران بإصبعين مفعّل (يمكن تدوير الخريطة الحية)
 const _liveInteraction =
-    InteractionOptions(flags: InteractiveFlag.all & ~InteractiveFlag.rotate);
+    InteractionOptions(flags: InteractiveFlag.all, rotationThreshold: 5);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -1512,14 +1513,11 @@ class _HomeState extends State<Home> {
       final rectDraw = draw;
       return Stack(children: [
         ClipRect(
-          child: InteractiveViewer(
-            transformationController: tc,
-            constrained: false,
+          child: RotatableView(
+            controller: tc,
+            enabled: !rectDraw,
             minScale: 0.02,
             maxScale: 12,
-            boundaryMargin: const EdgeInsets.all(3000),
-            panEnabled: !rectDraw,
-            scaleEnabled: !rectDraw,
             child: SizedBox(
               width: w,
               height: h,
@@ -1776,7 +1774,7 @@ class _HomeState extends State<Home> {
           FloatingActionButton.small(
               heroTag: 'lc',
               tooltip: 'العودة للمنطقة',
-              onPressed: () => mc.move(c0, z0),
+              onPressed: () => mc.moveAndRotate(c0, z0, 0),
               child: const Icon(Icons.center_focus_strong)),
           const SizedBox(height: 6),
           FloatingActionButton.small(
@@ -2676,4 +2674,89 @@ class _LivePickerState extends State<LivePicker> {
           ),
         ]),
       );
+}
+
+
+/// عارض يدعم التحريك والتكبير والتدوير بإصبعين (بديل InteractiveViewer
+/// الذي لا يدعم الدوران). يتحكم به [TransformationController] كالسابق.
+class RotatableView extends StatefulWidget {
+  final TransformationController controller;
+  final bool enabled;
+  final double minScale, maxScale;
+  final Widget child;
+  const RotatableView({
+    super.key,
+    required this.controller,
+    required this.child,
+    this.enabled = true,
+    this.minScale = 0.02,
+    this.maxScale = 12,
+  });
+  @override
+  State<RotatableView> createState() => _RotatableViewState();
+}
+
+class _RotatableViewState extends State<RotatableView> {
+  Matrix4 _m0 = Matrix4.identity();
+  Offset _f0 = Offset.zero;
+
+  void _start(ScaleStartDetails d) {
+    _m0 = widget.controller.value.clone();
+    _f0 = d.localFocalPoint;
+  }
+
+  void _update(ScaleUpdateDetails d) {
+    final s0 = _m0.getMaxScaleOnAxis();
+    final ns = (s0 * d.scale).clamp(widget.minScale, widget.maxScale);
+    final k = ns / s0;
+    final f = d.localFocalPoint;
+    widget.controller.value = Matrix4.identity()
+      ..translate(f.dx, f.dy)
+      ..rotateZ(d.rotation)
+      ..scale(k)
+      ..translate(-_f0.dx, -_f0.dy)
+      ..multiply(_m0);
+  }
+
+  // عجلة الفأرة (ويب / ويندوز): تكبير حول المؤشر
+  void _signal(PointerSignalEvent e) {
+    if (!widget.enabled || e is! PointerScrollEvent) return;
+    final m = widget.controller.value;
+    final s0 = m.getMaxScaleOnAxis();
+    final ns = (s0 * math.exp(-e.scrollDelta.dy / 300))
+        .clamp(widget.minScale, widget.maxScale);
+    final k = ns / s0;
+    final p = e.localPosition;
+    widget.controller.value = Matrix4.identity()
+      ..translate(p.dx, p.dy)
+      ..scale(k)
+      ..translate(-p.dx, -p.dy)
+      ..multiply(m);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      onPointerSignal: _signal,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onScaleStart: widget.enabled ? _start : null,
+        onScaleUpdate: widget.enabled ? _update : null,
+        child: ClipRect(
+          child: AnimatedBuilder(
+            animation: widget.controller,
+            builder: (_, child) => OverflowBox(
+              alignment: Alignment.topLeft,
+              minWidth: 0,
+              minHeight: 0,
+              maxWidth: double.infinity,
+              maxHeight: double.infinity,
+              child: Transform(transform: widget.controller.value, child: child),
+            ),
+            child: widget.child,
+          ),
+        ),
+      ),
+    );
+  }
 }
