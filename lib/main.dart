@@ -1745,46 +1745,63 @@ class _HomeState extends State<Home> {
                           FilledButton(onPressed: saveEdit, child: const Text('حفظ')),
                           TextButton(onPressed: cancelEdit, child: const Text('إلغاء')),
                         ])),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Row(children: [
-                  for (final e in (byType ? typeColors : statusColors).entries) ...[
-                    Icon(Icons.square, color: byType ? typeColor(e.key) : e.value, size: 14),
-                    Text(' ${e.key}   '),
-                  ],
-                  const Spacer(),
-                  TextButton(
-                      onPressed: () => setState(() => byType = !byType),
-                      child: Text(byType ? 'التلوين: النوع' : 'التلوين: الحالة')),
-                ]),
-              ),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Row(children: [
-                  if (f.active)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 6),
+              // شريط واحد: دليل الألوان + التلوين + الفلاتر (يتمرر أفقياً)
+              SizedBox(
+                height: 44,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  children: [
+                    Center(
+                        child: Row(children: [
+                      for (final e in (byType ? typeColors : statusColors).entries) ...[
+                        Icon(Icons.square,
+                            color: byType ? typeColor(e.key) : e.value, size: 14),
+                        Text(' ${e.key}  '),
+                      ],
+                    ])),
+                    const SizedBox(width: 4),
+                    Center(
                       child: ActionChip(
-                          avatar: const Icon(Icons.list, size: 18),
-                          label: Text(
-                              'النتائج (${DB.allProps.where(f.match).length})'),
-                          onPressed: showResults),
+                          visualDensity: VisualDensity.compact,
+                          avatar: const Icon(Icons.palette_outlined, size: 16),
+                          label: Text(byType ? 'النوع' : 'الحالة'),
+                          onPressed: () => setState(() => byType = !byType)),
                     ),
-                  for (final t in [null, ...types])
-                    Padding(
-                      padding: const EdgeInsets.only(left: 6),
-                      child: ChoiceChip(
-                          label: Text(t == null ? 'الكل' : '$t فقط'),
-                          selected: f.type == t,
-                          onSelected: (_) => setState(() => f.type = t)),
+                    const SizedBox(width: 10),
+                    if (f.active)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: Center(
+                          child: ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              avatar: const Icon(Icons.list, size: 18),
+                              label: Text(
+                                  'النتائج (${DB.allProps.where(f.match).length})'),
+                              onPressed: showResults),
+                        ),
+                      ),
+                    for (final t in [null, ...types])
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: Center(
+                          child: ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(t == null ? 'الكل' : '$t فقط'),
+                              selected: f.type == t,
+                              onSelected: (_) => setState(() => f.type = t)),
+                        ),
+                      ),
+                    const SizedBox(width: 6),
+                    Center(
+                      child: FilterChip(
+                          visualDensity: VisualDensity.compact,
+                          label: const Text('إخفاء الباقي'),
+                          selected: f.hideOthers,
+                          onSelected: (v) => setState(() => f.hideOthers = v)),
                     ),
-                  const SizedBox(width: 6),
-                  FilterChip(
-                      label: const Text('إخفاء الباقي'),
-                      selected: f.hideOthers,
-                      onSelected: (v) => setState(() => f.hideOthers = v)),
-                ]),
+                  ],
+                ),
               ),
               Expanded(child: viewer(m)),
             ]),
@@ -2629,397 +2646,4 @@ class _SettingsPageState extends State<SettingsPage> {
     final id = newId();
     await DB.putMap({
       'id': id,
-      'name': name,
-      'img': bytes,
-      'w': img.width,
-      'h': img.height,
-    });
-    setState(() {});
-  }
-
-  Future<void> addLiveMap() async {
-    final r = await Navigator.push<Map<String, dynamic>>(
-        context, MaterialPageRoute(builder: (_) => const LivePicker()));
-    if (r == null || !mounted) return;
-    final name = await askName('');
-    if (name == null || name.isEmpty) return;
-    await DB.putMap({
-      'id': newId(),
-      'name': name,
-      'kind': 'live',
-      'lat': r['lat'],
-      'lng': r['lng'],
-      'zoom': r['zoom'],
-    });
-    setState(() {});
-  }
-
-  Future<void> pickColor(String t) async {
-    final cur = typeColor(t).toARGB32();
-    final c = await showDialog<Color>(
-        context: context,
-        builder: (d) => AlertDialog(
-              title: Text('لون $t'),
-              content: Wrap(spacing: 10, runSpacing: 10, children: [
-                for (final col in palette)
-                  GestureDetector(
-                    onTap: () => Navigator.pop(d, col),
-                    child: CircleAvatar(
-                      backgroundColor: col,
-                      radius: 18,
-                      child: col.toARGB32() == cur
-                          ? const Icon(Icons.check, color: Colors.white)
-                          : null,
-                    ),
-                  ),
-              ]),
-            ));
-    if (c != null) {
-      await DB.setColor(t, c.toARGB32());
-      setState(() {});
-    }
-  }
-
-  Future<void> recompressAll() async {
-    if (!await confirm(context,
-        'سيتم تصغير كل الصور والخرائط المحفوظة (حتى 1600 بكسل للدور) وإعادة رفعها. الملفات القديمة تبقى في Supabase Storage حتى تحذفها يدوياً. متابعة؟')) {
-      return;
-    }
-    var saved = 0;
-    await withBusy(context, 'جارٍ تصغير الصور...', () async {
-      for (final p in DB.allProps) {
-        final old = (p['photos'] as List? ?? []).cast<Uint8List>();
-        if (old.isEmpty) continue;
-        final neu = [for (final b in old) await compressImage(b)];
-        var changed = false;
-        for (var i = 0; i < old.length; i++) {
-          if (neu[i].length < old[i].length) {
-            changed = true;
-            saved += old[i].length - neu[i].length;
-          }
-        }
-        if (changed) {
-          p['photos'] = neu;
-          await DB.putProp(p);
-        }
-      }
-      for (final m in DB.allMaps) {
-        if (m['img'] == null) continue;
-        final old = m['img'] as Uint8List;
-        final neu = await compressMapImage(old);
-        if (neu.length < old.length) {
-          final im = await decodeImageFromList(neu);
-          saved += old.length - neu.length;
-          final oldW = (m['w'] as num).toDouble();
-          final oldMpp = numOf(m['mpp']);
-          if (oldMpp != null && oldMpp > 0) m['mpp'] = oldMpp * oldW / im.width;
-          m['img'] = neu;
-          m['w'] = im.width;
-          m['h'] = im.height;
-          await DB.putMap(m);
-        }
-      }
-    });
-    if (mounted) {
-      setState(() {});
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(
-              'تم توفير ${(saved / 1048576).toStringAsFixed(1)} ميغابايت')));
-    }
-  }
-
-  Future<void> export() async {
-    final data = {
-      'maps': [
-        for (final m in DB.allMaps)
-          {...m, if (m['img'] != null) 'img': base64Encode(m['img'] as Uint8List)}
-      ],
-      'pois': DB.allPois,
-      'props': [
-        for (final p in DB.allProps)
-          {
-            ...p,
-            'photos': [
-              for (final x in (p['photos'] as List? ?? []).cast<Uint8List>())
-                base64Encode(x)
-            ]
-          }
-      ],
-    };
-    await FileSaver.instance.saveFile(
-        name: 'نسخة_احتياطية_${DateTime.now().toString().substring(0, 10)}',
-        bytes: Uint8List.fromList(utf8.encode(jsonEncode(data))),
-        ext: 'json',
-        mimeType: MimeType.json);
-  }
-
-  Future<void> import() async {
-    final r = await FilePicker.platform.pickFiles(
-        type: FileType.custom, allowedExtensions: ['json'], withData: true);
-    if (r == null || r.files.first.bytes == null) return;
-    try {
-      final d = jsonDecode(utf8.decode(r.files.first.bytes!));
-      for (final m in d['maps']) {
-        final x = asMap(m);
-        if (x['img'] is String) x['img'] = base64Decode(x['img'] as String);
-        await DB.putMap(x);
-      }
-      for (final x in (d['pois'] as List? ?? [])) {
-        await DB.putPoi(asMap(x));
-      }
-      for (final p in d['props']) {
-        final x = asMap(p);
-        x['photos'] = [
-          for (final s in (x['photos'] as List)) base64Decode(s as String)
-        ];
-        await DB.putProp(x);
-      }
-      setState(() {});
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('تم الاستيراد')));
-      }
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('ملف غير صالح')));
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final maps = DB.allMaps;
-    final props = DB.allProps;
-    String mapName(String id) =>
-        maps.firstWhere((m) => m['id'] == id, orElse: () => {'name': '?'})['name'];
-    return Scaffold(
-      appBar: AppBar(title: const Text('الإعدادات')),
-      body: ListView(children: [
-        if (Sync.enabled) ...[
-          ListTile(
-              leading: const Icon(Icons.sync),
-              title: const Text('مزامنة الآن'),
-              subtitle: ValueListenableBuilder<String>(
-                  valueListenable: Sync.status,
-                  builder: (_, s, __) => Text(s == 'ok'
-                      ? 'كل البيانات متزامنة'
-                      : s == 'syncing'
-                          ? 'جارٍ المزامنة...'
-                          : 'فشلت المزامنة (${DB.dirty.length} تغيير بانتظار الإرسال)\n${Sync.error.value}')),
-              onTap: Sync.kick),
-          ListTile(
-              leading: const Icon(Icons.logout),
-              title: const Text('تسجيل الخروج'),
-              onTap: () async {
-                await Sync.signOut();
-                if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
-              }),
-          const Divider(),
-        ],
-        const ListTile(title: Text('ألوان التظليل (حسب النوع)')),
-        for (final t in types)
-          ListTile(
-            leading: CircleAvatar(backgroundColor: typeColor(t), radius: 14),
-            title: Text(t),
-            subtitle: const Text('يغيّر لون كل الدور من هذا النوع'),
-            trailing: const Icon(Icons.palette),
-            onTap: () => pickColor(t),
-          ),
-        const Divider(),
-        const ListTile(title: Text('المناطق (الخرائط)')),
-        for (final m in maps)
-          ListTile(
-            leading: Icon(m['kind'] == 'live' ? Icons.satellite_alt : Icons.map),
-            title: Text(m['name']),
-            subtitle: Text(
-                '${props.where((p) => p['mapId'] == m['id']).length} دار'),
-            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-              IconButton(
-                  icon: const Icon(Icons.edit),
-                  onPressed: () async {
-                    final n = await askName(m['name']);
-                    if (n != null && n.isNotEmpty) {
-                      m['name'] = n;
-                      await DB.putMap(m);
-                      setState(() {});
-                    }
-                  }),
-              IconButton(
-                  icon: const Icon(Icons.delete),
-                  onPressed: () async {
-                    final n = props.where((p) => p['mapId'] == m['id']).length;
-                    // حذف الخريطة لا يحذف الدور: تبقى محفوظة بكامل معلوماتها
-                    if (await confirmCode(context,
-                        'حذف خريطة «${m['name']}»؟\nالدور والأراضي ($n) تبقى محفوظة بمعلوماتها كاملة، ويمكن استرجاع الخريطة من المحذوفات.')) {
-                      await DB.delMap(m['id']);
-                      setState(() {});
-                    }
-                  }),
-            ]),
-          ),
-        ListTile(
-            leading: const Icon(Icons.add_photo_alternate),
-            title: const Text('إضافة خريطة جديدة'),
-            onTap: addMap),
-        const Divider(),
-        const ListTile(title: Text('الدور المسجلة')),
-        for (final p in props)
-          ListTile(
-            title: Text('دار ${p['number']} - ${p['type']} (${p['status']})'),
-            subtitle: Text('${mapName(p['mapId'])} • ${fmtPrice(p['price'])}'),
-            onTap: () async {
-              await showEditor(context, p, false);
-              setState(() {});
-            },
-            trailing: IconButton(
-                icon: const Icon(Icons.delete),
-                onPressed: () async {
-                  if (await confirm(
-                      context, 'حذف هذا الدار؟ (يمكن استرجاعها من المحذوفات)')) {
-                    await DB.delProp(p['id']);
-                    setState(() {});
-                  }
-                }),
-          ),
-        const Divider(),
-        ListTile(
-            leading: const Icon(Icons.delete_sweep),
-            title: const Text('المحذوفات والتعارضات'),
-            subtitle: Text(
-                '${DB.deletedMaps.length + DB.deletedProps.length} محذوف • ${DB.conflicts.length} تعارض'),
-            onTap: () async {
-              await Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const TrashPage()));
-              setState(() {});
-            }),
-        if (!kIsWeb)
-          ListTile(
-              leading: const Icon(Icons.map_outlined),
-              title: const Text('الخرائط المخزنة للعمل بلا إنترنت'),
-              subtitle: Text(
-                  '${(CachedTileProvider.totalBytes / 1048576).toStringAsFixed(0)} ميغابايت • ${CachedTileProvider.count} مربع. تُحفظ تلقائياً ما تعرضه أثناء الاتصال. اضغط للمسح.'),
-              onTap: () async {
-                if (await confirm(context, 'مسح الخرائط المخزنة؟')) {
-                  await CachedTileProvider.clear();
-                  setState(() {});
-                }
-              }),
-        ListTile(
-            leading: const Icon(Icons.compress),
-            title: const Text('تصغير الصور الموجودة'),
-            subtitle: const Text('يضغط صور الدور والخرائط المحفوظة ويوفّر المساحة'),
-            onTap: recompressAll),
-        ListTile(
-            leading: const Icon(Icons.download),
-            title: const Text('تصدير نسخة احتياطية'),
-            onTap: export),
-        ListTile(
-            leading: const Icon(Icons.upload),
-            title: const Text('استيراد نسخة احتياطية'),
-            onTap: import),
-      ]),
-    );
-  }
-}
-
-// ---------------------------------------------------------------- اختيار منطقة الصورة الجوية
-class LivePicker extends StatefulWidget {
-  const LivePicker({super.key});
-  @override
-  State<LivePicker> createState() => _LivePickerState();
-}
-
-class _LivePickerState extends State<LivePicker> {
-  final mc = MapController();
-  int layer = savedLayer(1);
-
-  /// ينقل الخريطة إلى موقعي الحالي
-  Future<void> useGps() async {
-    final pos = await getGpsPosition(context);
-    if (pos == null || !mounted) return;
-    mc.move(LatLng(pos.latitude, pos.longitude), 18);
-  }
-
-  Future<void> goCoords() async {
-    final t = TextEditingController();
-    final s = await showDialog<String>(
-        context: context,
-        builder: (c) => AlertDialog(
-              title: const Text('الانتقال لإحداثيات'),
-              content: TextField(
-                  controller: t,
-                  autofocus: true,
-                  textDirection: TextDirection.ltr,
-                  decoration: const InputDecoration(
-                      hintText: '31.9961, 44.3148',
-                      helperText: 'الصق الإحداثيات من خرائط جوجل')),
-              actions: [
-                TextButton.icon(
-                    onPressed: () => Navigator.pop(c, '__gps__'),
-                    icon: const Icon(Icons.my_location),
-                    label: const Text('موقعي (GPS)')),
-                FilledButton(
-                    onPressed: () => Navigator.pop(c, t.text),
-                    child: const Text('انتقال'))
-              ],
-            ));
-    if (s == null) return;
-    if (s == '__gps__') return useGps();
-    final m = RegExp(r'(-?\d+(?:\.\d+)?)\s*[,،\s]\s*(-?\d+(?:\.\d+)?)')
-        .firstMatch(s);
-    if (m == null) return;
-    final la = double.parse(m[1]!), ln = double.parse(m[2]!);
-    if (la.abs() > 90 || ln.abs() > 180) return;
-    mc.move(LatLng(la, ln), 17);
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(
-          title: const Text('حرّك الخريطة إلى المنطقة'),
-          actions: [
-            IconButton(
-                tooltip: 'موقعي الحالي (GPS)',
-                icon: const Icon(Icons.my_location),
-                onPressed: useGps),
-            IconButton(
-                tooltip: 'إحداثيات',
-                icon: const Icon(Icons.pin_drop),
-                onPressed: goCoords),
-            layerMenu(layer, (v) => setState(() => layer = v)),
-          ],
-        ),
-        body: Stack(children: [
-          FlutterMap(
-            mapController: mc,
-            options: const MapOptions(
-              initialCenter: LatLng(33.2, 43.7),
-              initialZoom: 6,
-              minZoom: 3,
-              maxZoom: 21,
-              interactionOptions: _liveInteraction,
-            ),
-            children: baseLayers(layer),
-          ),
-          const IgnorePointer(
-              child: Center(child: Icon(Icons.add, size: 36, color: Colors.red))),
-          Positioned(
-            left: 16,
-            right: 16,
-            bottom: 16,
-            child: FilledButton.icon(
-                onPressed: () {
-                  final c = mc.camera;
-                  Navigator.pop(context, {
-                    'lat': c.center.latitude,
-                    'lng': c.center.longitude,
-                    'zoom': c.zoom,
-                  });
-                },
-                icon: const Icon(Icons.check),
-                label: const Text('اعتماد هذه المنطقة')),
-          ),
-        ]),
-      );
-}
+      'name'
