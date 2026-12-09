@@ -164,7 +164,7 @@ class App extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MaterialApp(
         debugShowCheckedModeBanner: false,
-        title: 'خريطة المكتب العقاري',
+        title: 'مكتب النجم',
         theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.teal),
         builder: (c, child) =>
             Directionality(textDirection: TextDirection.rtl, child: child!),
@@ -378,11 +378,6 @@ class _HomeState extends State<Home> {
   String? mapId, fitFor;
   double? fitW;
   bool draw = false, byType = true;
-  int drawMode = 0; // 0 مستطيل، 1 مضلع
-  List<Offset> drawPts = []; // نقاط المضلع أثناء الرسم (نموذج الإحداثيات)
-  Map<String, dynamic>? editP; // الدار التي يُعدَّل شكلها
-  List<Offset> editPts = [];
-  int dragIdx = -2; // رأس يُسحب في وضع التعديل (-1 المركز، -2 لا شيء)
   double lastScale = 1;
   int lastCount = 1;
   String? hl; // الدار المميّزة بعد الانتقال إليها
@@ -457,17 +452,14 @@ class _HomeState extends State<Home> {
 
   void resetTools() {
     a = b = null;
-    drawPts = [];
     draw = false;
-    editP = null;
-    editPts = [];
     focusP = null;
     placing = null;
     measuring = false;
     mPts = [];
   }
 
-  bool get busyTool => draw || editP != null || placing != null || measuring;
+  bool get busyTool => draw || placing != null || measuring;
 
   void zoom(double k) {
     final p = tc.toScene(Offset(vp.width / 2, vp.height / 2));
@@ -1073,13 +1065,6 @@ class _HomeState extends State<Home> {
                             icon: const Icon(Icons.edit),
                             label: const Text('تعديل')),
                         OutlinedButton.icon(
-                            onPressed: () {
-                              Navigator.pop(c);
-                              startEdit(p);
-                            },
-                            icon: const Icon(Icons.open_with),
-                            label: const Text('تعديل الشكل')),
-                        OutlinedButton.icon(
                             onPressed: () =>
                                 shareProp(context, p, mapNameOf(p['mapId'])),
                             icon: const Icon(Icons.share),
@@ -1113,288 +1098,6 @@ class _HomeState extends State<Home> {
                     ]),
               ),
             ));
-  }
-
-  // ---------------- تعديل شكل الدار
-  // تعديل حر: اسحب أي نقطة، اضغط على أي خط لكتابة طوله بالمتر،
-  // اضغط مطولاً على خط لإضافة نقطة وعلى نقطة لحذفها، والمقبض البرتقالي يحرّك الشكل كله.
-  void startEdit(Map<String, dynamic> p) {
-    setState(() {
-      draw = false;
-      a = b = null;
-      drawPts = [];
-      hl = null;
-      editP = p;
-      editPts = shapePts(p);
-      dragIdx = -2;
-      measuring = false;
-      mPts = [];
-    });
-  }
-
-  Future<void> saveEdit() async {
-    final p = Map<String, dynamic>.from(editP!);
-    setShape(p, editPts, isAxisRect(editPts), isLiveProp(p));
-    await DB.putProp(p);
-    if (mounted) {
-      setState(() {
-        editP = null;
-        editPts = [];
-      });
-    }
-  }
-
-  void cancelEdit() => setState(() {
-        editP = null;
-        editPts = [];
-      });
-
-  String _plain(double v) {
-    var s = v.toStringAsFixed(2);
-    if (s.contains('.')) {
-      s = s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
-    }
-    return s;
-  }
-
-  /// يغيّر طول الخط i إلى [len] متراً دون تغيير اتجاهه.
-  /// الرباعي المتوازي الأضلاع (ومنه المستطيل) يحافظ على شكله وزواياه.
-  void applyEdgeLength(int i, double len, bool fixFirst, Metric mt) {
-    final n = editPts.length, j = (i + 1) % n;
-    final q = [for (final o in editPts) mt.toM(o)];
-    final fixedI = fixFirst ? i : j, movI = fixFirst ? j : i;
-    final v = q[movI] - q[fixedI];
-    final cur = v.distance;
-    if (cur < 1e-9) return;
-    final delta = v / cur * (len - cur);
-    var parallelogram = false;
-    if (n == 4) {
-      final perim = (q[1] - q[0]).distance +
-          (q[2] - q[1]).distance +
-          (q[3] - q[2]).distance +
-          (q[0] - q[3]).distance;
-      parallelogram = ((q[0] + q[2]) - (q[1] + q[3])).distance < 0.02 * perim;
-    }
-    final live = mt.live;
-    Offset fix(Offset o) => live ? o : Offset(_c01(o.dx), _c01(o.dy));
-    editPts[movI] = fix(mt.fromM(q[movI] + delta));
-    if (parallelogram) {
-      final partner = fixFirst ? (j + 1) % n : (i - 1 + n) % n;
-      editPts[partner] = fix(mt.fromM(q[partner] + delta));
-    }
-  }
-
-  /// نافذة كتابة طول الخط. في خرائط الصور بلا مقياس تعمل كمعايرة للمقياس.
-  Future<void> editEdge(int i) async {
-    final p = editP!;
-    final live = isLiveProp(p);
-    final n = editPts.length, j = (i + 1) % n;
-    final mt = metricOf(p);
-    final cur = mt?.dist(editPts[i], editPts[j]);
-    final c = TextEditingController(text: cur == null ? '' : _plain(cur));
-    var fixFirst = true, calibrate = false;
-    final ok = await showDialog<bool>(
-        context: context,
-        builder: (_) => StatefulBuilder(
-              builder: (d, set) => AlertDialog(
-                title: Text('طول الخط ${i + 1}'),
-                content: SingleChildScrollView(
-                  child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (mt == null)
-                          const Padding(
-                            padding: EdgeInsets.only(bottom: 8),
-                            child: Text(
-                                'هذه الخريطة بلا مقياس. اكتب الطول الحقيقي لهذا الخط بالمتر لمعايرة الخريطة، وبعدها تظهر كل الأطوال والمساحات بالمتر.'),
-                          ),
-                        TextField(
-                            controller: c,
-                            autofocus: true,
-                            keyboardType: const TextInputType.numberWithOptions(
-                                decimal: true),
-                            decoration: const InputDecoration(
-                                labelText: 'الطول الحقيقي بالمتر',
-                                suffixText: 'م')),
-                        if (mt != null) ...[
-                          const SizedBox(height: 12),
-                          const Text('الطرف الذي يبقى ثابتاً:'),
-                          const SizedBox(height: 4),
-                          SegmentedButton<bool>(
-                            showSelectedIcon: false,
-                            segments: const [
-                              ButtonSegment(value: true, label: Text('بداية الخط')),
-                              ButtonSegment(value: false, label: Text('نهاية الخط')),
-                            ],
-                            selected: {fixFirst},
-                            onSelectionChanged: (s) => set(() => fixFirst = s.first),
-                          ),
-                          if (!live)
-                            SwitchListTile(
-                                contentPadding: EdgeInsets.zero,
-                                title: const Text('اعتماد هذا الطول لمعايرة الخريطة'),
-                                subtitle: const Text('بدل تغيير شكل الدار'),
-                                value: calibrate,
-                                onChanged: (v) => set(() => calibrate = v)),
-                        ],
-                      ]),
-                ),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(d, false),
-                      child: const Text('إلغاء')),
-                  FilledButton(
-                      onPressed: () => Navigator.pop(d, true),
-                      child: const Text('حفظ')),
-                ],
-              ),
-            ));
-    if (ok != true) return;
-    final v = numOf(c.text);
-    if (v == null || v <= 0) return snack('اكتب رقماً صحيحاً أكبر من صفر');
-    if (mt == null || calibrate) {
-      final rec = DB.maps.get(p['mapId']);
-      if (rec == null) return;
-      final mr = asMap(rec);
-      final dx = (editPts[i].dx - editPts[j].dx) * (mr['w'] as num).toDouble();
-      final dy = (editPts[i].dy - editPts[j].dy) * (mr['h'] as num).toDouble();
-      final px = math.sqrt(dx * dx + dy * dy);
-      if (px < 1) return snack('الخط قصير جداً للمعايرة');
-      mr['mpp'] = v / px;
-      await DB.putMap(mr);
-      snack('تمت معايرة الخريطة، ستظهر الأطوال والمساحات بالمتر');
-      if (mounted) setState(() {});
-    } else {
-      setState(() => applyEdgeLength(i, v, fixFirst, mt));
-    }
-  }
-
-  /// تحريك/تكبير الخريطة الجوية يدوياً (أثناء التعديل تُعطَّل حركتها الذاتية)
-  void liveView(MapController mc, Offset focal, Offset delta, double ratio) {
-    final cam = mc.camera;
-    final half = Offset(cam.nonRotatedSize.width / 2, cam.nonRotatedSize.height / 2);
-    final z = cam.zoom;
-    final z2 = math.max(3.0, math.min(21.0, z + math.log(ratio) / math.ln2));
-    final c = mercPx(cam.center.latitude, cam.center.longitude, z);
-    final prev = focal - delta;
-    final wf = (c + (prev - half)) * math.pow(2, z2 - z).toDouble();
-    final c2 = wf - (focal - half);
-    final ll = mercLatLng(c2, z2);
-    mc.move(LatLng(ll.lat, ll.lng), z2);
-  }
-
-  void imageView(Offset focal, Offset delta, double ratio) {
-    var r = ratio;
-    final cs = tc.value.getMaxScaleOnAxis();
-    if (cs * r < .02 || cs * r > 12) r = 1;
-    final prev = focal - delta;
-    final m = Matrix4.identity()
-      ..translate(focal.dx, focal.dy)
-      ..scale(r)
-      ..translate(-prev.dx, -prev.dy);
-    tc.value = m * tc.value;
-  }
-
-  /// طبقة التعديل فوق الخريطة. تستقبل كل اللمسات بنفسها (لا تنافس الخريطة).
-  Widget editOverlay({
-    required Offset Function(Offset) toScr,
-    required Offset Function(Offset) fromScr,
-    required void Function(Offset focal, Offset delta, double ratio) moveView,
-    required Metric? metric,
-  }) {
-    List<Offset> scrPts() => [for (final o in editPts) toScr(o)];
-    final lens = metric == null ? null : edgeLengths(editPts, metric);
-    // رأس (0..n) أو -1 المركز أو -2 لا شيء
-    int hit(Offset p) {
-      final s = scrPts();
-      var best = -2;
-      var bd = 34.0;
-      for (var i = 0; i < s.length; i++) {
-        final d = (s[i] - p).distance;
-        if (d < bd) {
-          bd = d;
-          best = i;
-        }
-      }
-      if (best >= 0) return best;
-      return (centroid(s) - p).distance < 36 ? -1 : -2;
-    }
-
-    int edgeAt(Offset p) {
-      final s = scrPts();
-      for (final o in s) {
-        if ((o - p).distance < 30) return -1;
-      }
-      if ((centroid(s) - p).distance < 36) return -1;
-      var best = -1;
-      var bd = 28.0;
-      for (var i = 0; i < s.length; i++) {
-        final d = distToSeg(p, s[i], s[(i + 1) % s.length]);
-        if (d < bd) {
-          bd = d;
-          best = i;
-        }
-      }
-      return best;
-    }
-
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onScaleStart: (d) {
-        lastScale = 1;
-        lastCount = d.pointerCount;
-        setState(() => dragIdx = d.pointerCount == 1 ? hit(d.localFocalPoint) : -2);
-      },
-      onScaleUpdate: (d) {
-        final changed = d.pointerCount != lastCount;
-        if (changed) {
-          lastCount = d.pointerCount;
-          lastScale = d.scale;
-        }
-        final delta = changed ? Offset.zero : d.focalPointDelta;
-        if (d.pointerCount >= 2) {
-          final r = d.scale / lastScale;
-          lastScale = d.scale;
-          if (dragIdx != -2) {
-            setState(() => dragIdx = -2);
-          }
-          moveView(d.localFocalPoint, delta, r);
-        } else if (dragIdx >= 0 && dragIdx < editPts.length) {
-          setState(() => editPts[dragIdx] = fromScr(toScr(editPts[dragIdx]) + delta));
-        } else if (dragIdx == -1) {
-          setState(() => editPts = [for (final o in editPts) fromScr(toScr(o) + delta)]);
-        } else {
-          moveView(d.localFocalPoint, delta, 1);
-        }
-      },
-      onScaleEnd: (_) => setState(() => dragIdx = -2),
-      onTapUp: (d) {
-        final i = edgeAt(d.localPosition);
-        if (i >= 0) editEdge(i);
-      },
-      onLongPressStart: (d) {
-        final p = d.localPosition, s = scrPts();
-        final vi = hit(p);
-        if (vi >= 0) {
-          if (editPts.length > 3) {
-            HapticFeedback.mediumImpact();
-            setState(() => editPts.removeAt(vi));
-          } else {
-            snack('أقل عدد نقاط هو 3');
-          }
-          return;
-        }
-        final ei = edgeAt(p);
-        if (ei >= 0) {
-          HapticFeedback.mediumImpact();
-          final q = fromScr(projOnSeg(p, s[ei], s[(ei + 1) % s.length]));
-          setState(() => editPts.insert(ei + 1, q));
-        }
-      },
-      child: CustomPaint(
-          size: Size.infinite, painter: EditPainter(scrPts(), lens, dragIdx)),
-    );
   }
 
   // ---------------- قياس المسافة بالدبابيس
@@ -1611,7 +1314,7 @@ class _HomeState extends State<Home> {
     return Scaffold(
       appBar: AppBar(
         title: m == null
-            ? const Text('خريطة المكتب')
+            ? const Text('مكتب النجم')
             : DropdownButton<String>(
                 value: m['id'],
                 underline: const SizedBox(),
@@ -1630,12 +1333,11 @@ class _HomeState extends State<Home> {
               isSelected: draw,
               icon: const Icon(Icons.add_box_outlined),
               selectedIcon: const Icon(Icons.add_box),
-              onPressed: (m == null || editP != null || placing != null)
+              onPressed: (m == null || placing != null)
                   ? null
                   : () => setState(() {
                         draw = !draw;
                         a = b = null;
-                        drawPts = [];
                         measuring = false;
                         mPts = [];
                       })),
@@ -1671,43 +1373,8 @@ class _HomeState extends State<Home> {
                         spacing: 8,
                         runSpacing: 4,
                         crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          SegmentedButton<int>(
-                            showSelectedIcon: false,
-                            style: const ButtonStyle(
-                                visualDensity: VisualDensity.compact),
-                            segments: const [
-                              ButtonSegment(
-                                  value: 0,
-                                  icon: Icon(Icons.crop_square),
-                                  label: Text('مستطيل')),
-                              ButtonSegment(
-                                  value: 1,
-                                  icon: Icon(Icons.change_history),
-                                  label: Text('مضلع')),
-                            ],
-                            selected: {drawMode},
-                            onSelectionChanged: (s) => setState(() {
-                              drawMode = s.first;
-                              a = b = null;
-                              drawPts = [];
-                            }),
-                          ),
-                          if (drawMode == 0)
-                            const Text('اسحب لرسم الدار (التحريك معطل)')
-                          else ...[
-                            Text('اضغط لإضافة نقاط (${drawPts.length})'),
-                            IconButton(
-                                tooltip: 'تراجع عن آخر نقطة',
-                                icon: const Icon(Icons.undo),
-                                onPressed: drawPts.isEmpty
-                                    ? null
-                                    : () => setState(() => drawPts.removeLast())),
-                            FilledButton(
-                                onPressed:
-                                    drawPts.length < 3 ? null : () => finishPoly(m),
-                                child: const Text('إنهاء')),
-                          ],
+                        children: const [
+                          Text('اسحب لرسم الدار (التحريك معطل)'),
                         ])),
               if (measuring) measureBar(m),
               if (placing != null)
@@ -1729,21 +1396,6 @@ class _HomeState extends State<Home> {
                           TextButton(
                               onPressed: () => setState(() => placing = null),
                               child: const Text('إلغاء')),
-                        ])),
-              if (editP != null)
-                Container(
-                    width: double.infinity,
-                    color: Colors.lightBlue.shade100,
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    child: Wrap(
-                        spacing: 8,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                              'تعديل شكل دار ${editP!['number']}: اسحب النقاط • اضغط على أي خط لكتابة طوله • مطولاً على خط لإضافة نقطة أو على نقطة لحذفها'),
-                          FilledButton(onPressed: saveEdit, child: const Text('حفظ')),
-                          TextButton(onPressed: cancelEdit, child: const Text('إلغاء')),
                         ])),
               // شريط واحد: دليل الألوان + التلوين + الفلاتر (يتمرر أفقياً)
               SizedBox(
@@ -1824,7 +1476,7 @@ class _HomeState extends State<Home> {
           tc.value = fp != null ? focusM(fp, w, h) : fitM(w, h);
         });
       }
-      final rectDraw = draw && drawMode == 0;
+      final rectDraw = draw;
       return Stack(children: [
         ClipRect(
           child: InteractiveViewer(
@@ -1833,8 +1485,8 @@ class _HomeState extends State<Home> {
             minScale: 0.02,
             maxScale: 12,
             boundaryMargin: const EdgeInsets.all(3000),
-            panEnabled: !rectDraw && editP == null,
-            scaleEnabled: !rectDraw && editP == null,
+            panEnabled: !rectDraw,
+            scaleEnabled: !rectDraw,
             child: SizedBox(
               width: w,
               height: h,
@@ -1847,7 +1499,7 @@ class _HomeState extends State<Home> {
                     final sc = tc.value.getMaxScaleOnAxis();
                     return Stack(children: [
                       for (final p in ps)
-                        if (p['id'] != editP?['id']) shapeWidget(p, w, h, sc, imgMetric),
+                        shapeWidget(p, w, h, sc, imgMetric),
                       if (mPts.isNotEmpty)
                         Positioned.fill(
                             child: IgnorePointer(
@@ -1859,13 +1511,6 @@ class _HomeState extends State<Home> {
                         if (x['lat'] == null && x['mapId'] == m['id'] && x['id'] != placing?['id'])
                           poiMarker(x, Offset((x['x'] as num) * w, (x['y'] as num) * h),
                               1 / sc, sc >= .3),
-                      if (draw && drawMode == 1 && drawPts.isNotEmpty)
-                        Positioned.fill(
-                            child: IgnorePointer(
-                                child: CustomPaint(
-                                    painter: DraftPainter([
-                          for (final o in drawPts) Offset(o.dx * w, o.dy * h)
-                        ], 1 / sc)))),
                     ]);
                   },
                 ),
@@ -1898,15 +1543,6 @@ class _HomeState extends State<Home> {
                           _c01(d.localPosition.dx / w), _c01(d.localPosition.dy / h)),
                     ),
                   ),
-                if (draw && drawMode == 1)
-                  Positioned.fill(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTapUp: (d) => setState(() => drawPts.add(Offset(
-                          _c01(d.localPosition.dx / w),
-                          _c01(d.localPosition.dy / h)))),
-                    ),
-                  ),
                 if (a != null && b != null)
                   Positioned.fromRect(
                     rect: Rect.fromPoints(a!, b!),
@@ -1920,22 +1556,6 @@ class _HomeState extends State<Home> {
             ),
           ),
         ),
-        if (editP != null && editP!['mapId'] == m['id'])
-          Positioned.fill(
-            child: AnimatedBuilder(
-              animation: tc,
-              builder: (_, __) => editOverlay(
-                toScr: (o) =>
-                    MatrixUtils.transformPoint(tc.value, Offset(o.dx * w, o.dy * h)),
-                fromScr: (s) {
-                  final q = tc.toScene(s);
-                  return Offset(_c01(q.dx / w), _c01(q.dy / h));
-                },
-                moveView: imageView,
-                metric: metricOf(editP!),
-              ),
-            ),
-          ),
         Positioned(
           left: 8,
           bottom: 8,
@@ -1966,7 +1586,7 @@ class _HomeState extends State<Home> {
   Color colOf(Map<String, dynamic> p) =>
       (byType ? typeColor(p['type']) : statusColors[p['status']]) ?? Colors.grey;
 
-  /// مضلع الدار على نقاط الشاشة (الضغط داخل المضلع فقط) مع أطوال الأضلاع بالمتر
+  /// مضلع الدار على نقاط الشاشة (الضغط داخل المضلع فقط)
   Widget? polyBody(Map<String, dynamic> p, List<Offset> model, List<Offset> scr,
       double border, Metric? mt,
       {double k = 1}) {
@@ -1983,8 +1603,7 @@ class _HomeState extends State<Home> {
           painter: PolyPainter(scr, isHl ? Colors.yellow : colOf(p),
               isHl ? border * 2.5 : border,
               label: '${p['number']}',
-              k: k,
-              lens: mt == null ? null : edgeLengths(model, mt)),
+              k: k),
         ),
       ),
     );
@@ -2034,16 +1653,12 @@ class _HomeState extends State<Home> {
           initialZoom: startZ,
           minZoom: 3,
           maxZoom: 21,
-          interactionOptions: editP != null
-              ? const InteractionOptions(flags: InteractiveFlag.none)
-              : _liveInteraction,
+          interactionOptions: _liveInteraction,
           onTap: (tp, ll) {
             if (placing != null) {
               placeLive(ll);
             } else if (measuring) {
               setState(() => mPts.add(Offset(ll.longitude, ll.latitude)));
-            } else if (draw && drawMode == 1) {
-              setState(() => drawPts.add(Offset(ll.longitude, ll.latitude)));
             }
           },
         ),
@@ -2055,7 +1670,7 @@ class _HomeState extends State<Home> {
             Offset scr(Offset o) => cam.latLngToScreenOffset(LatLng(o.dy, o.dx));
             return Stack(children: [
               for (final p in ps)
-                if (p['id'] != editP?['id']) liveShape(p, cam, p['mapId'] == m['id']),
+                liveShape(p, cam, p['mapId'] == m['id']),
               // أسماء المناطق الأخرى: اضغط للانتقال إليها
               for (final x in others) regionTag(x, cam),
               for (final x in DB.allPois)
@@ -2066,12 +1681,6 @@ class _HomeState extends State<Home> {
                           (x['lat'] as num).toDouble(), (x['lng'] as num).toDouble())),
                       1,
                       cam.zoom >= 15),
-              if (draw && drawMode == 1 && drawPts.isNotEmpty)
-                Positioned.fill(
-                    child: IgnorePointer(
-                        child: CustomPaint(
-                            painter: DraftPainter(
-                                [for (final o in drawPts) scr(o)], 1)))),
               if (me != null) ...meDot(cam),
               if (mPts.isNotEmpty)
                 Positioned.fill(
@@ -2083,25 +1692,7 @@ class _HomeState extends State<Home> {
           }),
         ],
       ),
-      if (editP != null && editP!['mapId'] == m['id'])
-        Positioned.fill(
-          child: StreamBuilder(
-            stream: mc.mapEventStream,
-            builder: (_, __) {
-              final cam = mc.camera;
-              return editOverlay(
-                toScr: (o) => cam.latLngToScreenOffset(LatLng(o.dy, o.dx)),
-                fromScr: (s) {
-                  final ll = cam.screenOffsetToLatLng(s);
-                  return Offset(ll.longitude, ll.latitude);
-                },
-                moveView: (f, d, r) => liveView(mc, f, d, r),
-                metric: metricOf(editP!),
-              );
-            },
-          ),
-        ),
-      if (draw && drawMode == 0)
+      if (draw)
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
@@ -2113,7 +1704,7 @@ class _HomeState extends State<Home> {
             onPanEnd: (_) => finishLive(m, mc),
           ),
         ),
-      if (draw && drawMode == 0 && a != null && b != null)
+      if (draw && a != null && b != null)
         Positioned.fromRect(
           rect: Rect.fromPoints(a!, b!),
           child: IgnorePointer(
@@ -2256,14 +1847,6 @@ class _HomeState extends State<Home> {
     setState(() => draw = false);
   }
 
-  Future<void> finishPoly(Map<String, dynamic> m) async {
-    if (drawPts.length < 3) return;
-    final p = blankProp(m['id']);
-    setShape(p, List<Offset>.of(drawPts), false, m['kind'] == 'live');
-    setState(() => drawPts = []);
-    await showEditor(context, p, true);
-    if (mounted) setState(() => draw = false);
-  }
 }
 
 Future<bool> confirm(BuildContext c, String msg) async =>
