@@ -19,7 +19,20 @@ import 'tilecache.dart';
 import 'trash.dart';
 
 const types = ['بيت', 'هيكل', 'أرض'];
-const docs = ['سند زراعي', 'تجاوز', 'أخرى'];
+const docs = ['سند', 'زراعي', 'تجاوز', 'أخرى'];
+
+/// نوع السند (القيمة القديمة «سند زراعي» تُعتبر «زراعي»)
+String docOf(Map<String, dynamic> p) {
+  final d = '${p['doc'] ?? ''}';
+  return d == 'سند زراعي' ? 'زراعي' : d;
+}
+
+/// نص السند للعرض: «أخرى» يظهر معها ما كُتب إن وُجد
+String docText(Map<String, dynamic> p) {
+  final d = docOf(p);
+  final o = '${p['docOther'] ?? ''}'.trim();
+  return (d == 'أخرى' && o.isNotEmpty) ? 'أخرى: $o' : d;
+}
 const statuses = ['معروض', 'محجوز', 'مباع'];
 const statusColors = {
   'معروض': Colors.green,
@@ -318,7 +331,7 @@ class Filt {
     }
     if (urgent && p['urgent'] != true) return false;
     if (type != null && p['type'] != type) return false;
-    if (doc != null && p['doc'] != doc) return false;
+    if (doc != null && docOf(p) != doc) return false;
     if (status != null && p['status'] != status) return false;
     if (maxPrice != null || minPrice != null) {
       final pr = double.tryParse(
@@ -1033,7 +1046,7 @@ class _HomeState extends State<Home> {
                       const Divider(),
                       row('المنطقة', mapNameOf(p['mapId'])),
                       row('النوع', p['type']),
-                      row('السند', p['doc']),
+                      row('السند', docText(p)),
                       row('الحالة', p['status']),
                       if (p['urgent'] == true) row('مستعجل', 'نعم'),
                       row('السعر', fmtPrice(p['price'])),
@@ -1836,6 +1849,7 @@ class _HomeState extends State<Home> {
         'number': '',
         'type': types[0],
         'doc': docs[0],
+        'docOther': '',
         'status': statuses[0],
         'urgent': false,
         'price': '',
@@ -2008,7 +2022,7 @@ Future<void> shareProp(
   final text = [
     'دار رقم ${p['number']}${region.isEmpty ? '' : ' - $region'}',
     'النوع: ${p['type']}',
-    'السند: ${p['doc']}',
+    'السند: ${docText(p)}',
     'الحالة: ${p['status']}',
     if (p['urgent'] == true) 'مستعجل',
     if (price.isNotEmpty) 'السعر: $price',
@@ -2065,7 +2079,7 @@ class PropEditor extends StatefulWidget {
 
 class _PropEditorState extends State<PropEditor> {
   late Map<String, dynamic> p;
-  late TextEditingController num, price, area, owner, phone, notes;
+  late TextEditingController num, price, area, owner, phone, notes, docOther;
   late List<Uint8List> photos;
 
   @override
@@ -2078,6 +2092,7 @@ class _PropEditorState extends State<PropEditor> {
     owner = TextEditingController(text: p['owner'] ?? '');
     phone = TextEditingController(text: p['phone']);
     notes = TextEditingController(text: p['notes']);
+    docOther = TextEditingController(text: '${p['docOther'] ?? ''}');
     photos = (p['photos'] as List? ?? []).cast<Uint8List>().toList();
   }
 
@@ -2113,7 +2128,12 @@ class _PropEditorState extends State<PropEditor> {
               controller: num,
               decoration: const InputDecoration(labelText: 'رقم الدار')),
           chips('النوع', types, p['type'], (v) => setState(() => p['type'] = v)),
-          chips('السند', docs, p['doc'], (v) => setState(() => p['doc'] = v)),
+          chips('السند', docs, docOf(p), (v) => setState(() => p['doc'] = v)),
+          if (docOf(p) == 'أخرى')
+            TextField(
+                controller: docOther,
+                decoration: const InputDecoration(
+                    labelText: 'اكتب نوع السند (اختياري)')),
           chips('الحالة', statuses, p['status'],
               (v) => setState(() => p['status'] = v)),
           SwitchListTile(
@@ -2176,6 +2196,9 @@ class _PropEditorState extends State<PropEditor> {
                   p['owner'] = owner.text.trim();
                   p['phone'] = phone.text.trim();
                   p['notes'] = notes.text.trim();
+                  p['doc'] = docOf(p);
+                  p['docOther'] =
+                      docOf(p) == 'أخرى' ? docOther.text.trim() : '';
                   p['photos'] = photos;
                   await DB.putProp(p);
                   if (mounted) Navigator.pop(context);
