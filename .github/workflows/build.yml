@@ -1,0 +1,113 @@
+name: Build Web, Android APK and Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate web platform files
+        run: |
+          flutter create . --platforms=web --project-name real_estate_map
+          git checkout -- lib pubspec.yaml || true
+      - run: flutter pub get
+      - name: Build web
+        run: flutter build web --release --base-href "/${{ github.event.repository.name }}/"
+      # نسخة قابلة للتنزيل من الويب (اختيارية)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-app
+          path: build/web
+      # نسخة GitHub Pages
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+  deploy-web:
+    needs: web
+    if: startsWith(github.ref, 'refs/heads/')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate android platform files
+        run: |
+          flutter create . --platforms=android --project-name real_estate_map
+          git checkout -- lib pubspec.yaml
+          M=android/app/src/main/AndroidManifest.xml
+          # صلاحية الإنترنت مطلوبة للمزامنة في نسخة release
+          grep -q 'android.permission.INTERNET' $M || sed -i '0,/<application/s//<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' $M
+          # صلاحية الموقع لزر «موقعي» (GPS)
+          for P in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION; do
+            grep -q "android.permission.$P" $M || sed -i "0,/<application/s//<uses-permission android:name=\"android.permission.$P\"\/>\n    <application/" $M
+          done
+          sed -i 's/android:label="[^"]*"/android:label="خريطة المكتب"/' $M
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - run: cp build/app/outputs/flutter-apk/app-release.apk RealEstateMap.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: RealEstateMap.apk
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: RealEstateMap.apk
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate windows platform files
+        run: |
+          flutter create . --platforms=windows --project-name real_estate_map
+          git checkout -- lib pubspec.yaml
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - name: Zip
+        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath RealEstateMap-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-app
+          path: RealEstateMap-windows.zip
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: RealEstateMap-windows.zip
