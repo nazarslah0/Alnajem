@@ -37,6 +37,10 @@ String docText(Map<String, dynamic> p) {
 /// هل الدار مستعجلة (يقبل true أو النص 'true' القادم من المزامنة)
 bool isUrgent(Map<String, dynamic> p) =>
     p['urgent'] == true || '${p['urgent']}'.toLowerCase() == 'true';
+/// هل الدار تُباع بالأقساط
+bool isInstallments(Map<String, dynamic> p) =>
+    p['installments'] == true ||
+    '${p['installments']}'.toLowerCase() == 'true';
 const statuses = ['معروض', 'محجوز', 'مباع'];
 const statusColors = {
   'معروض': Colors.green,
@@ -323,8 +327,10 @@ class Filt {
   double? maxPrice, minPrice;
   bool hideOthers = false;
   bool urgent = false; // المستعجلة فقط
+  bool installments = false; // دور الأقساط فقط
   bool get active =>
       urgent ||
+      installments ||
       q.isNotEmpty ||
       type != null ||
       doc != null ||
@@ -337,6 +343,7 @@ class Filt {
       return false;
     }
     if (urgent && !isUrgent(p)) return false;
+    if (installments && !isInstallments(p)) return false;
     if (type != null && p['type'] != type) return false;
     if (doc != null && docOf(p) != doc) return false;
     if (status != null && p['status'] != status) return false;
@@ -546,6 +553,10 @@ class _HomeState extends State<Home> {
                     chips('الأولوية', const ['مستعجل'], f.urgent ? 'مستعجل' : null,
                         (v) => set(() => f.urgent = v != null),
                         all: true),
+                    chips('البيع', const ['أقساط'],
+                        f.installments ? 'أقساط' : null,
+                        (v) => set(() => f.installments = v != null),
+                        all: true),
                   ]),
                 ),
                 actions: [
@@ -559,6 +570,7 @@ class _HomeState extends State<Home> {
                           ..maxPrice = null
                           ..minPrice = null
                           ..urgent = false
+                          ..installments = false
                           ..hideOthers = false;
                         Navigator.pop(c);
                       },
@@ -646,7 +658,7 @@ class _HomeState extends State<Home> {
                                       ? typeColor(p['type'])
                                       : statusColors[p['status']]),
                               title: Text(
-                                  'قطعة ${p['number']} • ${p['type']}${isUrgent(p) ? ' 🔥 مستعجل' : ''}'),
+                                  'قطعة ${p['number']} • ${p['type']}${isUrgent(p) ? ' 🔥 مستعجل' : ''}${isInstallments(p) ? ' 💰 أقساط' : ''}'),
                               subtitle: Text(
                                   '${mapNameOf(p['mapId'])} • ${p['status']}${fmtPrice(p['price']).isEmpty ? '' : ' • ${fmtPrice(p['price'])}'}'),
                               trailing: const Icon(Icons.chevron_left),
@@ -1053,6 +1065,7 @@ class _HomeState extends State<Home> {
                       row('السند', docText(p)),
                       row('الحالة', p['status']),
                       if (isUrgent(p)) row('مستعجل', 'نعم'),
+                      if (isInstallments(p)) row('أقساط', 'نعم'),
                       row('السعر', fmtPrice(p['price'])),
                       if (area != null) row('المساحة', '${fmtNum(area)} م²'),
                       if (ppm != null) row('سعر المتر', fmtNum(ppm)),
@@ -1481,13 +1494,16 @@ class _HomeState extends State<Home> {
                             onSelected: (v) => setState(() => f.urgent = v)),
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    Center(
-                      child: FilterChip(
-                          visualDensity: VisualDensity.compact,
-                          label: const Text('إخفاء الباقي'),
-                          selected: f.hideOthers,
-                          onSelected: (v) => setState(() => f.hideOthers = v)),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: Center(
+                        child: ChoiceChip(
+                            visualDensity: VisualDensity.compact,
+                            label: const Text('أقساط'),
+                            selected: f.installments,
+                            onSelected: (v) =>
+                                setState(() => f.installments = v)),
+                      ),
                     ),
                   ],
                 ),
@@ -1845,6 +1861,7 @@ class _HomeState extends State<Home> {
         'docOther': '',
         'status': statuses[0],
         'urgent': false,
+        'installments': false,
         'price': '',
         'area': '',
         'owner': '',
@@ -2018,6 +2035,7 @@ Future<void> shareProp(
     'السند: ${docText(p)}',
     'الحالة: ${p['status']}',
     if (isUrgent(p)) 'مستعجل',
+    if (isInstallments(p)) 'أقساط',
     if (price.isNotEmpty) 'السعر: $price',
     if (dims != null) 'الأبعاد: $dims',
     if (area != null) 'المساحة: ${fmtNum(area)} م²',
@@ -2119,9 +2137,9 @@ class _PropEditorState extends State<PropEditor> {
               style: Theme.of(context).textTheme.titleLarge),
           TextField(
               controller: num,
-              keyboardType: TextInputType.number,
-              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-              decoration: const InputDecoration(labelText: 'رقم القطعة')),
+              keyboardType: TextInputType.text,
+              decoration: const InputDecoration(
+                  labelText: 'رقم القطعة (رقم أو نص)')),
           chips('النوع', types, p['type'], (v) => setState(() => p['type'] = v)),
           chips('السند', docs, docOf(p), (v) => setState(() => p['doc'] = v)),
           if (docOf(p) == 'أخرى')
@@ -2138,6 +2156,12 @@ class _PropEditorState extends State<PropEditor> {
               title: const Text('مستعجل'),
               value: isUrgent(p),
               onChanged: (v) => setState(() => p['urgent'] = v)),
+          SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              secondary: const Icon(Icons.payments, color: Colors.green),
+              title: const Text('أقساط'),
+              value: isInstallments(p),
+              onChanged: (v) => setState(() => p['installments'] = v)),
           TextField(
               controller: price,
               keyboardType: TextInputType.number,
