@@ -186,7 +186,7 @@ class App extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MaterialApp(
         debugShowCheckedModeBanner: false,
-        title: 'مكتب النجم للعقار',
+        title: 'النجم للعقار',
         theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.teal),
         builder: (c, child) =>
             Directionality(textDirection: TextDirection.rtl, child: child!),
@@ -260,7 +260,7 @@ class _LoginPageState extends State<LoginPage> {
               child: Column(mainAxisSize: MainAxisSize.min, children: [
                 Image.asset('assets/icon/icon.png', height: 120),
                 const SizedBox(height: 12),
-                Text('مكتب النجم للعقار',
+                Text('النجم للعقار',
                     style: Theme.of(context).textTheme.titleLarge),
                 const SizedBox(height: 16),
                 TextField(
