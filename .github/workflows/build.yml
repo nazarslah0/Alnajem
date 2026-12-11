@@ -155,13 +155,24 @@ jobs:
           sed -i 's/L"real_estate_map"/L"النجم للعقار"/' windows/runner/main.cpp
           dart run flutter_launcher_icons -f icons_windows.yaml
       - run: flutter build windows --release
-      - name: Zip
+      - name: Zip (نسخة محمولة)
         run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath RealEstateMap-windows.zip
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-app
-          path: RealEstateMap-windows.zip
+          path: |
+            installer_out/Alnajem-Setup.exe
+            RealEstateMap-windows.zip
       - if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: RealEstateMap-windows.zip
+          files: |
+            installer_out/Alnajem-Setup.exe
+            RealEstateMap-windows.zip
