@@ -27,7 +27,7 @@ jobs:
       - run: flutter pub get
       - name: Set web name and icons
         run: |
-          sed -i 's/real_estate_map/مكتب النجم للعقار/g' web/index.html web/manifest.json
+          sed -i 's/real_estate_map/النجم للعقار/g' web/index.html web/manifest.json
           dart run flutter_launcher_icons -f icons_web.yaml
       - name: Build web
         run: flutter build web --release --base-href "/${{ github.event.repository.name }}/"
@@ -78,7 +78,7 @@ jobs:
           for P in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION; do
             grep -q "android.permission.$P" $M || sed -i "0,/<application/s//<uses-permission android:name=\"android.permission.$P\"\/>\n    <application/" $M
           done
-          sed -i 's/android:label="[^"]*"/android:label="مكتب النجم للعقار"/' $M
+          sed -i 's/android:label="[^"]*"/android:label="النجم للعقار"/' $M
       # إضافات أندرويد القديمة (file_picker...) مبنية على android-34 وتحتاج 36 أو أحدث
       - name: Force compileSdk 36 for all plugins
         run: |
@@ -118,7 +118,14 @@ jobs:
             fi
             echo "Attempt $i failed, retrying..."; sleep 10
           done
-      - run: flutter build apk --release
+      # تحميل مكتبات Gradle قد يفشل مؤقتًا (429 Too Many Requests)؛ نعيد المحاولة
+      - name: Build APK with retry
+        run: |
+          for i in 1 2 3 4; do
+            if flutter build apk --release; then exit 0; fi
+            echo "Build attempt $i failed, waiting before retry..."; sleep 60
+          done
+          exit 1
       - run: cp build/app/outputs/flutter-apk/app-release.apk RealEstateMap.apk
       - uses: actions/upload-artifact@v4
         with:
@@ -145,7 +152,7 @@ jobs:
       - name: Set Windows title and icon
         shell: bash
         run: |
-          sed -i 's/L"real_estate_map"/L"مكتب النجم للعقار"/' windows/runner/main.cpp
+          sed -i 's/L"real_estate_map"/L"النجم للعقار"/' windows/runner/main.cpp
           dart run flutter_launcher_icons -f icons_windows.yaml
       - run: flutter build windows --release
       - name: Zip
