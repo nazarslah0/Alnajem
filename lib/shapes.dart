@@ -333,6 +333,81 @@ class EditPainter extends CustomPainter {
   bool shouldRepaint(covariant EditPainter old) => true;
 }
 
+// ---- تعديل الشكل: ثمان نقاط على المستطيل المحيط (4 زوايا + 4 منتصفات)
+/// ترتيب المقابض: 0 زاوية(min,min) 1 منتصف الأعلى 2 زاوية(max,min) 3 منتصف اليمين
+/// 4 زاوية(max,max) 5 منتصف الأسفل 6 زاوية(min,max) 7 منتصف اليسار
+const _hx = [-1, 0, 1, 1, 1, 0, -1, -1];
+const _hy = [-1, -1, -1, 0, 1, 1, 1, 0];
+
+/// هل المقبض رقم [i] في منتصف ضلع (وليس زاوية)؟
+bool isMidHandle(int i) => i.isOdd;
+
+Rect bboxOf(List<Offset> pts) {
+  var minX = pts.first.dx, maxX = minX, minY = pts.first.dy, maxY = minY;
+  for (final o in pts) {
+    minX = math.min(minX, o.dx);
+    maxX = math.max(maxX, o.dx);
+    minY = math.min(minY, o.dy);
+    maxY = math.max(maxY, o.dy);
+  }
+  return Rect.fromLTRB(minX, minY, maxX, maxY);
+}
+
+/// مواقع المقابض الثمانية (بإحداثيات الشكل)
+List<Offset> bboxHandles(List<Offset> pts) {
+  final r = bboxOf(pts);
+  double v(int role, double lo, double hi) =>
+      role < 0 ? lo : (role > 0 ? hi : (lo + hi) / 2);
+  return [
+    for (var i = 0; i < 8; i++)
+      Offset(v(_hx[i], r.left, r.right), v(_hy[i], r.top, r.bottom))
+  ];
+}
+
+/// يسحب المقبض [h] إلى [target] فيتمدد/ينكمش الشكل كله بالنسبة للجهة المقابلة.
+/// [minD] أصغر عرض/ارتفاع مسموح به (لمنع انقلاب الشكل).
+List<Offset> resizeByHandle(List<Offset> pts, int h, Offset target, Offset minD) {
+  final r = bboxOf(pts);
+  var nl = r.left, nr = r.right, nt = r.top, nb = r.bottom;
+  if (_hx[h] < 0) nl = math.min(target.dx, r.right - minD.dx);
+  if (_hx[h] > 0) nr = math.max(target.dx, r.left + minD.dx);
+  if (_hy[h] < 0) nt = math.min(target.dy, r.bottom - minD.dy);
+  if (_hy[h] > 0) nb = math.max(target.dy, r.top + minD.dy);
+  final w = r.width, hh = r.height;
+  return [
+    for (final o in pts)
+      Offset(
+        w <= 0 ? o.dx : nl + (o.dx - r.left) * (nr - nl) / w,
+        hh <= 0 ? o.dy : nt + (o.dy - r.top) * (nb - nt) / hh,
+      )
+  ];
+}
+
+/// رسم الشكل أثناء تعديل شكله (المضلع + أطوال الأضلاع). المقابض ودوائرها ودكمة النقل أدوات منفصلة.
+class ShapeEditPainter extends CustomPainter {
+  final List<Offset> pts;
+  final List<double>? lens;
+  final double k;
+  ShapeEditPainter(this.pts, this.lens, this.k);
+
+  @override
+  void paint(Canvas c, Size s) {
+    final path = Path()..addPolygon(pts, true);
+    c.drawPath(path, Paint()..color = Colors.blue.withOpacity(.2));
+    c.drawPath(
+        path,
+        Paint()
+          ..color = Colors.blue
+          ..style = PaintingStyle.stroke
+          ..strokeJoin = StrokeJoin.round
+          ..strokeWidth = 3 * k);
+    drawEdgeLabels(c, pts, lens, k, minLen: 38, bg: const Color(0xE60D47A1));
+  }
+
+  @override
+  bool shouldRepaint(covariant ShapeEditPainter old) => true;
+}
+
 /// مسودة المضلع أثناء الرسم (خط مفتوح ونقاط).
 class DraftPainter extends CustomPainter {
   final List<Offset> pts;
