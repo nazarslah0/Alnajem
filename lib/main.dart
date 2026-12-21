@@ -386,6 +386,9 @@ class Home extends StatefulWidget {
   State<Home> createState() => _HomeState();
 }
 
+/// عنصر مخفي داخل Stack: يجب أن يكون Positioned وإلا انكمش الـ Stack إلى حجم صفر واختفت كل الدور
+const _hiddenShape = Positioned(left: 0, top: 0, width: 0, height: 0, child: SizedBox.shrink());
+
 double _c01(double v) => v < 0 ? 0 : (v > 1 ? 1 : v);
 
 class _HomeState extends State<Home> {
@@ -1703,11 +1706,11 @@ class _HomeState extends State<Home> {
 
   Widget shapeWidget(
       Map<String, dynamic> p, double w, double h, double sc, Metric? mt) {
-    if (editP != null && p['id'] == editP!['id']) return const SizedBox.shrink();
+    if (editP != null && p['id'] == editP!['id']) return _hiddenShape;
     final model = shapePts(p);
     final scr = [for (final o in model) Offset(o.dx * w, o.dy * h)];
     final body = polyBody(p, model, scr, 2 / sc, mt, k: 1 / sc);
-    return body == null ? const SizedBox.shrink() : Positioned.fill(child: body);
+    return body == null ? _hiddenShape : Positioned.fill(child: body);
   }
 
   // ---------------- الصورة الجوية المباشرة
@@ -1896,14 +1899,14 @@ class _HomeState extends State<Home> {
   }
 
   Widget liveShape(Map<String, dynamic> p, MapCamera cam, bool mine) {
-    if (p['lat1'] == null) return const SizedBox.shrink();
-    if (editP != null && p['id'] == editP!['id']) return const SizedBox.shrink();
+    if (p['lat1'] == null) return _hiddenShape;
+    if (editP != null && p['id'] == editP!['id']) return _hiddenShape;
     final model = shapePts(p);
     final scr = [
       for (final o in model) cam.latLngToScreenOffset(LatLng(o.dy, o.dx))
     ];
     final body = polyBody(p, model, scr, 2, Metric.live(centroid(model).dy));
-    if (body == null) return const SizedBox.shrink();
+    if (body == null) return _hiddenShape;
     return Positioned.fill(child: mine ? body : Opacity(opacity: .75, child: body));
   }
 
