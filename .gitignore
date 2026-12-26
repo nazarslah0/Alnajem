@@ -9,3 +9,6 @@ pubspec.lock
 .idea/
 *.iml
 .DS_Store
+*.jks
+*.keystore
+key.properties
