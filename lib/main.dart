@@ -7,14 +7,22 @@ import 'package:file_saver/file_saver.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart'
-    show PointerSignalEvent, PointerScrollEvent, DragStartBehavior;
+    show
+        PointerEvent,
+        PointerSignalEvent,
+        PointerScrollEvent,
+        EagerGestureRecognizer;
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart' show LatLng;
 import 'package:share_plus/share_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' show AuthException;
+import 'backup.dart';
 import 'db.dart';
+import 'onedrive.dart';
+import 'onedrive_tile.dart';
+import 'video.dart';
 import 'imgutil.dart';
 import 'shapes.dart';
 import 'tilecache.dart';
@@ -180,6 +188,7 @@ Future<void> main() async {
   await CachedTileProvider.init();
   await Sync.init();
   Sync.start();
+  Future.delayed(const Duration(seconds: 30), OneDrive.auto);
   runApp(const App());
 }
 
@@ -421,6 +430,7 @@ class _HomeState extends State<Home> {
   Map<String, dynamic>? editP; // دار يُعدَّل شكلها الآن (ثمان نقاط + نقل)
   List<Offset> ePts = []; // نقاط الشكل أثناء التعديل (بإحداثيات الشكل)
   int eActive = -2; // المقبض المسحوب (-1 = زر النقل، -2 = لا شيء)
+  int? ePtr; // الإصبع الذي يسحب المقبض الآن
   List<Offset> mPts = [];
   Map<String, dynamic>? placing; // معلم ينتظر تحديد موقعه بالضغط على الخريطة
   Timer? hlT;
@@ -498,6 +508,7 @@ class _HomeState extends State<Home> {
     editP = null;
     ePts = [];
     eActive = -2;
+    ePtr = null;
   }
 
   bool get busyTool => draw || placing != null || measuring || editP != null;
@@ -1104,6 +1115,16 @@ class _HomeState extends State<Home> {
                               ]),
                         ),
                       ],
+                      if (videosOf(p).isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        Wrap(spacing: 8, runSpacing: 6, children: [
+                          for (final (i, v) in videosOf(p).indexed)
+                            OutlinedButton.icon(
+                                onPressed: () => playVideo(context, v),
+                                icon: const Icon(Icons.play_circle),
+                                label: Text('فيديو ${i + 1}')),
+                        ]),
+                      ],
                       const SizedBox(height: 12),
                       Wrap(spacing: 8, runSpacing: 6, children: [
                         FilledButton.icon(
@@ -1591,7 +1612,7 @@ class _HomeState extends State<Home> {
                         ...editTools(
                             toScr: (o) => Offset(o.dx * w, o.dy * h),
                             toModel: (s) => Offset(s.dx / w, s.dy / h),
-                            minD: Offset(16 / (w * sc), 16 / (h * sc)),
+                            minD: Offset(2 / w, 2 / h),
                             k: 1 / sc,
                             live: false,
                             bounds: Size(w, h)),
@@ -1774,12 +1795,13 @@ class _HomeState extends State<Home> {
                       final ll = cam.screenOffsetToLatLng(s);
                       return Offset(ll.longitude, ll.latitude);
                     },
-                    minD: () {
-                      final a0 = cam.screenOffsetToLatLng(Offset.zero),
-                          a1 = cam.screenOffsetToLatLng(const Offset(16, 16));
-                      return Offset((a1.longitude - a0.longitude).abs(),
-                          (a1.latitude - a0.latitude).abs());
-                    }(),
+                    // أصغر طول/عرض للأرض: متر واحد
+                    minD: Offset(
+                        1 /
+                            (111320 *
+                                math.cos(
+                                    centroid(ePts).dy * math.pi / 180)),
+                        1 / 110574),
                     k: 1,
                     live: true),
               // أسماء المناطق الأخرى: اضغط للانتقال إليها
@@ -1923,6 +1945,7 @@ class _HomeState extends State<Home> {
         editP = null;
         ePts = [];
         eActive = -2;
+        ePtr = null;
       });
 
   Future<void> saveShapeEdit() async {
@@ -1934,6 +1957,7 @@ class _HomeState extends State<Home> {
       editP = null;
       ePts = [];
       eActive = -2;
+      ePtr = null;
     });
     await DB.putProp(p);
     snack('تم حفظ الشكل الجديد');
@@ -1960,6 +1984,46 @@ class _HomeState extends State<Home> {
     setState(() => ePts = [for (final o in ePts) o + d]);
   }
 
+  /// منطقة سحب تحجز الإصبع لحظة اللمس، حتى لا تأخذه الخريطة وتتحرك بدل الشكل.
+  /// (الخريطة الحية تلتقط السحب بعد مسافة أقصر من GestureDetector العادي)
+  Widget _grab(
+      {required int id,
+      required void Function(Offset) onDrag,
+      required Widget child}) {
+    void end(PointerEvent e) {
+      if (e.pointer != ePtr) return;
+      setState(() {
+        ePtr = null;
+        eActive = -2;
+      });
+    }
+
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (e) {
+        if (ePtr != null) return;
+        setState(() {
+          ePtr = e.pointer;
+          eActive = id;
+        });
+      },
+      onPointerMove: (e) {
+        if (e.pointer == ePtr) onDrag(e.localDelta);
+      },
+      onPointerUp: end,
+      onPointerCancel: end,
+      child: RawGestureDetector(
+        behavior: HitTestBehavior.opaque,
+        gestures: <Type, GestureRecognizerFactory>{
+          EagerGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+                  () => EagerGestureRecognizer(), (_) {}),
+        },
+        child: child,
+      ),
+    );
+  }
+
   Widget _editHandle(int i, Offset c, double k, void Function(Offset) onDrag) {
     final mid = isMidHandle(i), on = eActive == i;
     final r = (mid ? 15.0 : 10.0) * k, hit = 40 * k;
@@ -1968,13 +2032,9 @@ class _HomeState extends State<Home> {
       top: c.dy - hit / 2,
       width: hit,
       height: hit,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        dragStartBehavior: DragStartBehavior.down,
-        onPanStart: (_) => setState(() => eActive = i),
-        onPanUpdate: (d) => onDrag(d.delta),
-        onPanEnd: (_) => setState(() => eActive = -2),
-        onPanCancel: () => setState(() => eActive = -2),
+      child: _grab(
+        id: i,
+        onDrag: onDrag,
         child: Center(
           child: Container(
             width: 2 * r,
@@ -2004,13 +2064,9 @@ class _HomeState extends State<Home> {
       top: c.dy - 17 * k,
       width: 76 * k,
       height: 34 * k,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        dragStartBehavior: DragStartBehavior.down,
-        onPanStart: (_) => setState(() => eActive = -1),
-        onPanUpdate: (d) => onDrag(d.delta),
-        onPanEnd: (_) => setState(() => eActive = -2),
-        onPanCancel: () => setState(() => eActive = -2),
+      child: _grab(
+        id: -1,
+        onDrag: onDrag,
         child: FittedBox(
           child: Container(
             width: 76,
@@ -2039,6 +2095,12 @@ class _HomeState extends State<Home> {
     );
   }
 
+  /// يبعد موضع المقبض عن المركز [c] إلى مسافة [minR] على الأقل
+  Offset _spread(Offset p, Offset c, double minR) {
+    final v = p - c, d = v.distance;
+    return (d >= minR || d == 0) ? p : c + v * (minR / d);
+  }
+
   /// أدوات تعديل الشكل: رسم المضلع + 8 مقابض + زر النقل.
   /// [toScr]/[toModel] تحويل بين إحداثيات الشكل وإحداثيات الشاشة (أو المشهد).
   List<Widget> editTools({
@@ -2052,15 +2114,21 @@ class _HomeState extends State<Home> {
     if (ePts.length < 3 || editP == null) return const [];
     final hs = bboxHandles(ePts);
     final scr = [for (final o in ePts) toScr(o)];
-    // زر النقل فوق الشكل عند أعلى زاوية (وتحته إن كان الشكل ملاصقاً لحافة الصورة)
-    var top = scr.first, bottom = scr.first;
-    for (final o in scr) {
-      if (o.dy < top.dy) top = o;
-      if (o.dy > bottom.dy) bottom = o;
+    // عند تصغير الخريطة تتكدس النقاط فوق بعضها، فنبعدها عن المركز بحد أدنى
+    final ctr = toScr(bboxOf(ePts).center);
+    final hp = [
+      for (var i = 0; i < 8; i++)
+        _spread(toScr(hs[i]), ctr, (isMidHandle(i) ? 46 : 68) * k)
+    ];
+    // زر النقل فوق أعلى نقطة (وتحت أسفل نقطة إن كان الشكل ملاصقاً لحافة الصورة)
+    var top = hp.first.dy, bottom = hp.first.dy;
+    for (final o in hp) {
+      top = math.min(top, o.dy);
+      bottom = math.max(bottom, o.dy);
     }
-    var mv = top + Offset(0, -46 * k);
+    var mv = Offset(ctr.dx, top - 42 * k);
     if (bounds != null) {
-      if (mv.dy < 20 * k) mv = bottom + Offset(0, 46 * k);
+      if (mv.dy < 20 * k) mv = Offset(ctr.dx, bottom + 42 * k);
       mv = Offset(
           mv.dx
               .clamp(40 * k, math.max(40 * k, bounds.width - 40 * k))
@@ -2075,7 +2143,7 @@ class _HomeState extends State<Home> {
               child: CustomPaint(
                   painter: ShapeEditPainter(scr, null, k)))),
       for (var i = 0; i < 8; i++)
-        _editHandle(i, toScr(hs[i]), k,
+        _editHandle(i, hp[i], k,
             (d) => _editResize(i, d, toScr, toModel, minD, live)),
       _moveButton(mv, k, (d) => _editMove(d, toScr, toModel, live)),
     ];
@@ -2322,6 +2390,7 @@ class _PropEditorState extends State<PropEditor> {
   late Map<String, dynamic> p;
   late TextEditingController num, price, area, owner, phone, notes, docOther;
   late List<Uint8List> photos;
+  late List<Map<String, dynamic>> videos;
 
   @override
   void initState() {
@@ -2335,6 +2404,12 @@ class _PropEditorState extends State<PropEditor> {
     notes = TextEditingController(text: p['notes']);
     docOther = TextEditingController(text: '${p['docOther'] ?? ''}');
     photos = (p['photos'] as List? ?? []).cast<Uint8List>().toList();
+    videos = videosOf(p);
+  }
+
+  Future<void> addVideos() async {
+    final out = await pickVideos(context);
+    if (mounted) setState(() => videos.addAll(out));
   }
 
   Future<void> addPhotos() async {
@@ -2434,6 +2509,16 @@ class _PropEditorState extends State<PropEditor> {
                 onPressed: addPhotos,
                 icon: const Icon(Icons.add_a_photo),
                 label: const Text('صور')),
+            for (var i = 0; i < videos.length; i++)
+              InputChip(
+                  avatar: const Icon(Icons.videocam),
+                  label: Text(
+                      'فيديو ${i + 1} • ${((videos[i]['size'] as num) / 1048576).toStringAsFixed(1)} م.ب'),
+                  onDeleted: () => setState(() => videos.removeAt(i))),
+            OutlinedButton.icon(
+                onPressed: addVideos,
+                icon: const Icon(Icons.video_call),
+                label: const Text('فيديو')),
           ]),
           const SizedBox(height: 12),
           Row(children: [
@@ -2449,6 +2534,7 @@ class _PropEditorState extends State<PropEditor> {
                   p['docOther'] =
                       docOf(p) == 'أخرى' ? docOther.text.trim() : '';
                   p['photos'] = photos;
+                  p['videos'] = videos;
                   await DB.putProp(p);
                   if (mounted) Navigator.pop(context);
                 },
@@ -2638,26 +2724,9 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> export() async {
-    final data = {
-      'maps': [
-        for (final m in DB.allMaps)
-          {...m, if (m['img'] != null) 'img': base64Encode(m['img'] as Uint8List)}
-      ],
-      'pois': DB.allPois,
-      'props': [
-        for (final p in DB.allProps)
-          {
-            ...p,
-            'photos': [
-              for (final x in (p['photos'] as List? ?? []).cast<Uint8List>())
-                base64Encode(x)
-            ]
-          }
-      ],
-    };
     await FileSaver.instance.saveFile(
         name: 'نسخة_احتياطية_${DateTime.now().toString().substring(0, 10)}',
-        bytes: Uint8List.fromList(utf8.encode(jsonEncode(data))),
+        bytes: buildBackup(),
         ext: 'json',
         mimeType: MimeType.json);
   }
@@ -2827,6 +2896,9 @@ class _SettingsPageState extends State<SettingsPage> {
             leading: const Icon(Icons.upload),
             title: const Text('استيراد نسخة احتياطية'),
             onTap: import),
+        const OneDriveSection(),
+        const ListTile(
+            leading: Icon(Icons.info_outline), title: Text('الإصدار 1.1.0')),
       ]),
     );
   }

@@ -15,8 +15,12 @@ int nowMs() => DateTime.now().millisecondsSinceEpoch;
 class DB {
   static late Box maps, props, pois, settings, dirty, meta, conflicts;
 
+  /// بيانات الفيديو التي لم تُرفع بعد (لا تُحمّل في الذاكرة إلا عند الحاجة)
+  static late LazyBox videos;
+
   static Future<void> init() async {
     await Hive.initFlutter();
+    videos = await Hive.openLazyBox('videos');
     maps = await Hive.openBox('maps');
     props = await Hive.openBox('props');
     pois = await Hive.openBox('pois');
@@ -112,6 +116,7 @@ class DB {
     r.remove('img');
     r.remove('imgPath');
     r.remove('photoPaths');
+    r.remove('videos');
     r['photos'] = <Uint8List>[];
     await box(kind).put(id, r);
     await dirty.put('$kind:$id', true);
@@ -250,6 +255,20 @@ class Sync {
     return path;
   }
 
+  static Future<void> _uploadVideo(Map<String, dynamic> v) async {
+    final h = v['h'] as String;
+    final bytes = await DB.videos.get(h) as Uint8List?;
+    if (bytes == null) return; // رُفع سابقاً أو أضيف من جهاز آخر
+    final ext = v['ext'];
+    await sb.storage.from('files').uploadBinary('videos/$h', bytes,
+        fileOptions: FileOptions(
+            upsert: true,
+            contentType: ext == 'mov'
+                ? 'video/quicktime'
+                : (ext == 'webm' ? 'video/webm' : 'video/mp4')));
+    await DB.videos.delete(h);
+  }
+
   static Future<List<Uint8List>> download(List<String> paths) async => [
         for (final p in paths) await sb.storage.from('files').download(p)
       ];
@@ -286,6 +305,7 @@ class Sync {
       }
 
       final data = Map<String, dynamic>.from(r);
+      var videoFailed = false;
       if (r['purged'] == true) {
         data.remove('imgPath');
         data.remove('photoPaths');
@@ -296,6 +316,15 @@ class Sync {
         if (kind == 'prop') {
           final ph = (r['photos'] as List? ?? []).cast<Uint8List>();
           data['photoPaths'] = [for (final b in ph) await _upload(b, 'photos')];
+          for (final v in (r['videos'] as List? ?? [])) {
+            try {
+              await _uploadVideo(asMap(v));
+            } catch (e) {
+              // لا نوقف مزامنة باقي البيانات بسبب فيديو؛ نعيد المحاولة لاحقاً
+              videoFailed = true;
+              error.value = 'تعذر رفع فيديو: $e';
+            }
+          }
         }
       }
       data.remove('img');
@@ -309,7 +338,9 @@ class Sync {
       });
       // لا نمسح العلامة إذا تغير السجل أثناء الإرسال
       final now = DB.box(kind).get(id);
-      if (now != null && (asMap(now)['u'] == r['u'])) await DB.dirty.delete(k);
+      if (!videoFailed && now != null && (asMap(now)['u'] == r['u'])) {
+        await DB.dirty.delete(k);
+      }
     }
   }
 
