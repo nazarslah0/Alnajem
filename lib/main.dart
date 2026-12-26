@@ -2513,7 +2513,7 @@ class _PropEditorState extends State<PropEditor> {
               InputChip(
                   avatar: const Icon(Icons.videocam),
                   label: Text(
-                      'فيديو ${i + 1} • ${((videos[i]['size'] as num) / 1048576).toStringAsFixed(1)} م.ب'),
+                      'فيديو ${i + 1} • ${((videos[i]['size'] as int) / 1048576).toStringAsFixed(1)} م.ب'),
                   onDeleted: () => setState(() => videos.removeAt(i))),
             OutlinedButton.icon(
                 onPressed: addVideos,
