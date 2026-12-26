@@ -118,14 +118,68 @@ jobs:
             fi
             echo "Attempt $i failed, retrying..."; sleep 10
           done
+      # توقيع النسخة بمفتاح ثابت محفوظ في GitHub Secrets
+      - name: Set up release signing
+        env:
+          KS_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KS_BASE64" ] || [ -z "$KS_PASS" ]; then
+            echo "::error::أضف السرّين ANDROID_KEYSTORE_BASE64 و ANDROID_KEYSTORE_PASSWORD في Settings ← Secrets and variables ← Actions"
+            exit 1
+          fi
+          echo "$KS_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass "$KS_PASS" -alias alnajem
+          if [ -f android/app/build.gradle.kts ]; then
+          cat >> android/app/build.gradle.kts <<'KTS'
+
+          android {
+              signingConfigs {
+                  create("upload") {
+                      storeFile = file(System.getenv("KS_PATH"))
+                      storePassword = System.getenv("KS_PASS")
+                      keyAlias = "alnajem"
+                      keyPassword = System.getenv("KS_PASS")
+                  }
+              }
+              buildTypes {
+                  getByName("release") { signingConfig = signingConfigs.getByName("upload") }
+              }
+          }
+          KTS
+          else
+          cat >> android/app/build.gradle <<'GRADLE'
+
+          android {
+              signingConfigs {
+                  upload {
+                      storeFile file(System.getenv("KS_PATH"))
+                      storePassword System.getenv("KS_PASS")
+                      keyAlias "alnajem"
+                      keyPassword System.getenv("KS_PASS")
+                  }
+              }
+              buildTypes {
+                  release { signingConfig signingConfigs.upload }
+              }
+          }
+          GRADLE
+          fi
       # تحميل مكتبات Gradle قد يفشل مؤقتًا (429 Too Many Requests)؛ نعيد المحاولة
       - name: Build APK with retry
+        env:
+          KS_PATH: ${{ runner.temp }}/release.jks
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           for i in 1 2 3 4; do
             if flutter build apk --release; then exit 0; fi
             echo "Build attempt $i failed, waiting before retry..."; sleep 60
           done
           exit 1
+      - name: Verify APK signature
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs build/app/outputs/flutter-apk/app-release.apk
       - run: cp build/app/outputs/flutter-apk/app-release.apk RealEstateMap.apk
       - uses: actions/upload-artifact@v4
         with:
