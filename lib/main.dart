@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
-import 'package:file_saver/file_saver.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart'
@@ -20,6 +19,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' show AuthException;
 import 'backup.dart';
 import 'db.dart';
+import 'files.dart';
 import 'onedrive.dart';
 import 'onedrive_tile.dart';
 import 'video.dart';
@@ -2723,45 +2723,58 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  void _say(String t) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+    }
+  }
+
   Future<void> export() async {
-    await FileSaver.instance.saveFile(
-        name: 'نسخة_احتياطية_${DateTime.now().toString().substring(0, 10)}',
-        bytes: buildBackup(),
-        ext: 'json',
-        mimeType: MimeType.json);
+    try {
+      if (await saveBackup(backupName(), buildBackup())) _say('تم حفظ النسخة');
+    } catch (e) {
+      _say('فشل التصدير: $e');
+    }
   }
 
   Future<void> import() async {
-    final r = await FilePicker.platform.pickFiles(
-        type: FileType.custom, allowedExtensions: ['json'], withData: true);
-    if (r == null || r.files.first.bytes == null) return;
     try {
+      // FileType.any لأن أندرويد قد يمنع اختيار ملفات json القادمة من التطبيقات
+      final r = await FilePicker.platform
+          .pickFiles(type: FileType.any, withData: true);
+      if (r == null) return;
       final d = jsonDecode(utf8.decode(r.files.first.bytes!));
-      for (final m in d['maps']) {
-        final x = asMap(m);
+      // نفحص الملف كله قبل الكتابة حتى لا يُستورد نصفه
+      final maps = [
+        for (final m in d['maps'] as List) asMap(m)
+      ];
+      for (final x in maps) {
         if (x['img'] is String) x['img'] = base64Decode(x['img'] as String);
+      }
+      final pois = [for (final x in (d['pois'] as List? ?? [])) asMap(x)];
+      final props = [for (final p in d['props'] as List) asMap(p)];
+      for (final x in props) {
+        x['photos'] = <Uint8List>[
+          for (final s in (x['photos'] as List? ?? []))
+            base64Decode(s as String)
+        ];
+      }
+      for (final x in maps) {
         await DB.putMap(x);
       }
-      for (final x in (d['pois'] as List? ?? [])) {
-        await DB.putPoi(asMap(x));
+      for (final x in pois) {
+        await DB.putPoi(x);
       }
-      for (final p in d['props']) {
-        final x = asMap(p);
-        x['photos'] = [
-          for (final s in (x['photos'] as List)) base64Decode(s as String)
-        ];
+      for (final x in props) {
         await DB.putProp(x);
       }
-      setState(() {});
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('تم الاستيراد')));
+      for (final e in asMap(d['colors'] ?? {}).entries) {
+        await DB.setColor(e.key, e.value as int);
       }
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('ملف غير صالح')));
-      }
+      if (mounted) setState(() {});
+      _say('تم استيراد ${maps.length} خريطة و${props.length} دار');
+    } catch (e) {
+      _say('تعذر الاستيراد: $e');
     }
   }
 

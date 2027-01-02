@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'backup.dart';
 import 'db.dart';
+import 'files.dart';
 import 'video.dart';
 
 /// نسخ احتياطي إلى OneDrive (أندرويد وويندوز).
@@ -83,7 +84,8 @@ class OneDrive {
     return j['access_token'] as String;
   }
 
-  static Future<void> _upload(String token, String path, Uint8List bytes) async {
+  static Future<void> _upload(String token, String path, int length,
+      Future<Uint8List> Function(int, int) read) async {
     final s = await http.post(Uri.parse('$_graph:/$path:/createUploadSession'),
         headers: {
           'Authorization': 'Bearer $token',
@@ -95,11 +97,11 @@ class OneDrive {
     if (s.statusCode != 200) throw 'OneDrive ${s.statusCode}: ${s.body}';
     final url = Uri.parse(asMap(jsonDecode(s.body))['uploadUrl'] as String);
     const chunk = 320 * 1024 * 10; // يجب أن يكون من مضاعفات 320 كيلوبايت
-    for (var i = 0; i < bytes.length; i += chunk) {
-      final end = math.min(i + chunk, bytes.length);
+    for (var i = 0; i < length; i += chunk) {
+      final end = math.min(i + chunk, length);
       final r = await http.put(url,
-          headers: {'Content-Range': 'bytes $i-${end - 1}/${bytes.length}'},
-          body: Uint8List.sublistView(bytes, i, end));
+          headers: {'Content-Range': 'bytes $i-${end - 1}/$length'},
+          body: await read(i, end));
       if (r.statusCode >= 300) throw 'OneDrive ${r.statusCode}: ${r.body}';
     }
   }
@@ -110,21 +112,29 @@ class OneDrive {
     _busy = true;
     try {
       final token = await _token();
-      await _upload(token, backupName(), buildBackup());
+      final data = buildBackup();
+      await _upload(token, backupName(), data.length,
+          (a, b) async => Uint8List.sublistView(data, a, b));
       for (final p in DB.allProps) {
         for (final v in videosOf(p)) {
           final h = v['h'] as String;
           if (DB.meta.get('od:$h') == true) continue;
-          var bytes = await DB.videos.get(h) as Uint8List?;
-          if (bytes == null) {
+          final ext = v['ext'] as String;
+          var length = await videoLength(h, ext);
+          Future<Uint8List> Function(int, int) read =
+              (a, b) => readVideo(h, ext, a, b);
+          if (length == null) {
             if (!Sync.signedIn) continue;
             try {
-              bytes = await Sync.sb.storage.from('files').download('videos/$h');
+              final old =
+                  await Sync.sb.storage.from('files').download('videos/$h');
+              length = old.length;
+              read = (a, b) async => Uint8List.sublistView(old, a, b);
             } catch (_) {
-              continue; // لم يُرفع بعد من الجهاز الآخر
+              continue; // الفيديو في جهاز آخر
             }
           }
-          await _upload(token, 'videos/$h.${v['ext']}', bytes);
+          await _upload(token, 'videos/$h.$ext', length, read);
           await DB.meta.put('od:$h', true);
         }
       }

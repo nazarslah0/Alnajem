@@ -10,6 +10,10 @@ Uint8List buildBackup() {
         {...m, if (m['img'] != null) 'img': base64Encode(m['img'] as Uint8List)}
     ],
     'pois': DB.allPois,
+    'colors': {
+      for (final k in DB.settings.keys)
+        if ('$k'.startsWith('c_')) '$k'.substring(2): DB.colorOf('$k'.substring(2))
+    },
     'props': [
       for (final p in DB.allProps)
         {
