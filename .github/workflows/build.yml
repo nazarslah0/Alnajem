@@ -180,6 +180,9 @@ jobs:
         run: |
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/apksigner" verify --print-certs build/app/outputs/flutter-apk/app-release.apk
+          # نتأكد أن صلاحية الإنترنت موجودة داخل الـ APK نفسه
+          "$BT/aapt" dump permissions build/app/outputs/flutter-apk/app-release.apk | tee perms.txt
+          grep -q 'android.permission.INTERNET' perms.txt || { echo "::error::APK بدون صلاحية الإنترنت"; exit 1; }
       - run: cp build/app/outputs/flutter-apk/app-release.apk RealEstateMap.apk
       - uses: actions/upload-artifact@v4
         with:
